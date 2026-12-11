@@ -299,3 +299,46 @@ fn restore_without_delete_fails_on_a_directory_it_cannot_create(
     );
     Ok(())
 }
+
+#[rstest]
+fn restore_with_one_reader_and_a_small_read_limit_reproduces_every_file(
+    tar_gz_testdata: Result<TestSource>,
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    // (reader_threads and read_limit bound the restore's memory; the bytes restored must not depend on them)
+    let (source, repo) = (tar_gz_testdata?, set_up_repo?.to_indexed_ids()?);
+    let opts = BackupOptions::default().as_path(PathBuf::from_str("test")?);
+    let _snapshot = repo.backup(&opts, &source.path_list(), SnapshotFile::default())?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let ls_opts = LsOptions::default().recursive(true);
+    let mut trees = Vec::new();
+    for (threads, limit) in [(None, None), (Some(1), Some(4096)), (Some(3), Some(1))] {
+        let dir = tempdir()?;
+        let dest = LocalDestination::new(dir.path().to_str().expect("utf-8"), true, false)?;
+        let mut ropts = RestoreOptions::default().no_ownership(true);
+        ropts.reader_threads = threads;
+        ropts.read_limit = limit;
+        let ls = repo.ls(&node, &ls_opts)?;
+        let plan = repo.prepare_restore(&ropts, ls.clone(), &dest, false)?;
+        repo.restore(plan, &ropts, ls, &dest)?;
+        let mut files = std::collections::BTreeMap::new();
+        for e in walkdir::WalkDir::new(dir.path()).sort_by_file_name() {
+            let e = e?;
+            if e.file_type().is_file() {
+                let _ = files.insert(
+                    e.path().strip_prefix(dir.path())?.to_path_buf(),
+                    fs::read(e.path())?,
+                );
+            }
+        }
+        trees.push(files);
+    }
+    assert!(!trees[0].is_empty());
+    assert_eq!(trees[0], trees[1], "1 reader, 4 KiB reads");
+    assert_eq!(
+        trees[0], trees[2],
+        "3 readers, 1-byte limit (each blob read alone)"
+    );
+    Ok(())
+}
