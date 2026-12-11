@@ -376,3 +376,123 @@ fn a_trust_predicate_decides_which_matching_files_are_read(
     assert_eq!(plan.stats.files.unchanged, 3);
     Ok(())
 }
+
+#[rstest]
+#[cfg(target_os = "linux")]
+fn restore_recording_reports_each_file_and_leaves_matching_metadata_alone(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+
+    let source = TestSource::new(tempdir()?);
+    fs::create_dir(source.path().join("d"))?;
+    for name in ["a", "b", "d/c"] {
+        fs::write(source.path().join(name), name)?;
+    }
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let restore_dir = tempdir()?;
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let opts = RestoreOptions::default().no_ownership(true);
+    let restore = |trust_all: bool| -> Result<BTreeMap<PathBuf, bool>> {
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let plan =
+            repo.prepare_restore_trusting(&opts, ls.clone(), &dest, false, &mut |_, _, _| {
+                trust_all
+            })?;
+        let mut seen = BTreeMap::new();
+        repo.restore_recording(plan, &opts, ls, &dest, &mut |path, node, read| {
+            assert!(node.is_file());
+            assert!(
+                seen.insert(path.to_path_buf(), read).is_none(),
+                "reported twice"
+            );
+        })?;
+        Ok(seen)
+    };
+    let want = |read| {
+        BTreeMap::from([
+            (PathBuf::from("test/a"), read),
+            (PathBuf::from("test/b"), read),
+            (PathBuf::from("test/d/c"), read),
+        ])
+    };
+
+    // a first restore writes every file
+    assert_eq!(restore(true)?, want(true));
+    let target = restore_dir.path().join("test");
+    let ctimes = |names: &[&str]| -> Result<Vec<(i64, i64)>> {
+        names
+            .iter()
+            .map(|n| fs::metadata(target.join(n)).map(|m| (m.ctime(), m.ctime_nsec())))
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    };
+    let before = ctimes(&["a", "b", "d/c"])?;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    // trusted files whose metadata already matches: reported as not read, and their ctime is unchanged
+    assert_eq!(restore(true)?, want(false));
+    assert_eq!(ctimes(&["a", "b", "d/c"])?, before);
+
+    // a trusted file whose permissions differ gets them set (so its ctime moves); the others don't
+    fs::set_permissions(
+        target.join("b"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
+    let b_before = ctimes(&["b"])?;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(restore(true)?, want(false));
+    assert_ne!(ctimes(&["b"])?, b_before);
+    assert_eq!(ctimes(&["a"])?, before[..1]);
+    assert_eq!(
+        fs::metadata(target.join("b"))?.mode() & 0o777,
+        fs::metadata(source.path().join("b"))?.mode() & 0o777
+    );
+
+    // files the restore had to read are reported as read
+    assert_eq!(restore(false)?, want(true));
+    Ok(())
+}
+
+#[rstest]
+#[cfg(not(windows))]
+fn file_matches_node_compares_the_bytes(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let source = TestSource::new(tempdir()?);
+    fs::write(source.path().join("f"), "AAAA")?;
+    fs::write(source.path().join("empty"), "")?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let restore_dir = tempdir()?;
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let opts = RestoreOptions::default().no_ownership(true);
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    repo.restore(plan, &opts, ls, &dest)?;
+
+    let f = repo.node_from_snapshot_path("latest:test/f", |_| true)?;
+    let empty = repo.node_from_snapshot_path("latest:test/empty", |_| true)?;
+    let fp = PathBuf::from("test/f");
+    assert!(repo.file_matches_node(&dest, &fp, &f)?);
+    assert!(repo.file_matches_node(&dest, &PathBuf::from("test/empty"), &empty)?);
+    fs::write(restore_dir.path().join("test/f"), "BBBB")?; // same size
+    assert!(!repo.file_matches_node(&dest, &fp, &f)?);
+    fs::write(restore_dir.path().join("test/f"), "AAAAA")?; // longer
+    assert!(!repo.file_matches_node(&dest, &fp, &f)?);
+    fs::remove_file(restore_dir.path().join("test/f"))?;
+    assert!(!repo.file_matches_node(&dest, &fp, &f)?);
+    Ok(())
+}

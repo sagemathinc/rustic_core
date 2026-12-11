@@ -172,7 +172,8 @@ pub use crate::{
         repair::{index::RepairIndexOptions, snapshots::RepairSnapshotsOptions},
         repoinfo::{BlobInfo, IndexInfos, PackInfo, RepoFileInfo, RepoFileInfos},
         restore::{
-            FileDirStats, RestoreOptions, RestorePlan, RestoreStats, SparseRestore, TrustFn,
+            FileDirStats, OnFileFn, RestoreOptions, RestorePlan, RestoreStats, SparseRestore,
+            TrustFn,
         },
         rewrite::RewriteOptions,
         sbcloud::{MergeConflict, PathEdit, TreeChange},

@@ -50,7 +50,9 @@ use crate::{
             snapshots::{RepairSnapshotsOptions, repair_snapshots},
         },
         repoinfo::{IndexInfos, RepoFileInfos},
-        restore::{RestoreOptions, RestorePlan, TrustFn, collect_and_prepare, restore_repository},
+        restore::{
+            OnFileFn, RestoreOptions, RestorePlan, TrustFn, collect_and_prepare, restore_repository,
+        },
         rewrite::{RewriteOptions, rewrite_snapshots, rewrite_snapshots_and_trees},
     },
     crypto::aespoly1305::Key,
@@ -1665,7 +1667,33 @@ impl<S: IndexedTree> Repository<S> {
         node_streamer: impl Iterator<Item = RusticResult<(PathBuf, Node)>>,
         dest: &LocalDestination,
     ) -> RusticResult<()> {
-        restore_repository(restore_infos, self, *opts, node_streamer, dest)
+        restore_repository(restore_infos, self, *opts, node_streamer, dest, None)
+    }
+
+    /// Like [`Repository::restore`], and calls `on_file` once per regular file after its metadata is settled, saying
+    /// whether the restore read or wrote it. A file it trusted (not read) whose metadata already matches its node is
+    /// left untouched, so its ctime doesn't change; that needs `no_ownership` or `numeric_id` (owners by name aren't
+    /// compared).
+    ///
+    /// # Errors
+    ///
+    /// As [`Repository::restore`].
+    pub fn restore_recording(
+        &self,
+        restore_infos: RestorePlan,
+        opts: &RestoreOptions,
+        node_streamer: impl Iterator<Item = RusticResult<(PathBuf, Node)>>,
+        dest: &LocalDestination,
+        on_file: &mut OnFileFn<'_>,
+    ) -> RusticResult<()> {
+        restore_repository(
+            restore_infos,
+            self,
+            *opts,
+            node_streamer,
+            dest,
+            Some(on_file),
+        )
     }
 
     /// Merge the given trees.
@@ -1939,6 +1967,20 @@ impl<S: IndexedFull> Repository<S> {
         dry_run: bool,
     ) -> RusticResult<RestorePlan> {
         collect_and_prepare(self, *opts, node_streamer, dest, dry_run, None)
+    }
+
+    /// Whether the file at `path` (relative to `dest`) holds exactly `node`'s content (read and hashed blob by blob).
+    ///
+    /// # Errors
+    ///
+    /// If an index entry for one of the node's blobs is missing, or the file can't be read.
+    pub fn file_matches_node(
+        &self,
+        dest: &LocalDestination,
+        path: &Path,
+        node: &Node,
+    ) -> RusticResult<bool> {
+        commands::restore::file_matches_node(self, dest, path, node)
     }
 
     /// Like [`Repository::prepare_restore`], but an existing file whose size and mtime match its node is trusted
