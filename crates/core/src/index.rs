@@ -286,6 +286,22 @@ impl GlobalIndex {
         Self::new_from_collector(be, p, IndexCollector::new(IndexType::Full))
     }
 
+    /// Create a new [`GlobalIndex`] from exactly these index files, without listing `index/` (`sb cloud`: HEAD names
+    /// the index files current at its commit).
+    ///
+    /// # Errors
+    ///
+    /// * If an index file can't be read (for example one replaced by a prune): the caller lists instead.
+    pub fn from_ids(be: &impl DecryptReadBackend, ids: Vec<crate::repofile::indexfile::IndexId>, p: &Progress) -> RusticResult<Self> {
+        let mut collector = IndexCollector::new(IndexType::Full);
+        p.set_title("reading index...");
+        for index in be.stream_list::<crate::repofile::IndexFile>(ids, p)? {
+            collector.extend(index?.1.packs);
+        }
+        p.finish();
+        Ok(Self::new_from_index(collector.into_index()))
+    }
+
     /// Create a new [`GlobalIndex`] with only full trees
     ///
     /// # Arguments

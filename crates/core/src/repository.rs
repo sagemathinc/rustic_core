@@ -1129,6 +1129,29 @@ impl<S: Open> Repository<S> {
         Ok(self.into_indexed_with_index(index))
     }
 
+    /// `sb cloud`: like `to_indexed()`, but from exactly the index files `ids` (hex), with no listing of `index/`.
+    ///
+    /// # Errors
+    ///
+    /// * If an id is malformed or an index file can't be read.
+    pub fn to_indexed_from_ids(self, ids: &[String]) -> RusticResult<Repository<IndexedFullStatus>> {
+        let ids = ids
+            .iter()
+            .map(|s| s.parse::<crate::Id>().map(crate::repofile::indexfile::IndexId::from))
+            .collect::<RusticResult<Vec<_>>>()?;
+        let index = GlobalIndex::from_ids(self.dbe(), ids, &self.progress_counter(""))?;
+        Ok(self.into_indexed_with_index(index))
+    }
+
+    /// `sb cloud`: the ids (hex) of the index files in the repository now (one listing of `index/`).
+    ///
+    /// # Errors
+    ///
+    /// * If listing fails.
+    pub fn list_index_ids(&self) -> RusticResult<Vec<String>> {
+        Ok(self.dbe().list(FileType::Index)?.into_iter().map(|id| id.to_hex().to_string()).collect())
+    }
+
     /// Turn the repository into the `IndexedFull` state by reading and storing the index
     ///
     /// This is similar to `to_indexed()`, but also lists the pack files and reads pack headers
