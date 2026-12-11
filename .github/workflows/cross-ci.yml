@@ -87,6 +87,8 @@ jobs:
       #  "unzip: command not found", exit 127. Images up to 20261129 still had it.)
       - name: Install unzip (Windows)
         if: runner.os == 'Windows'
+        # (bash is already this workflow's default; stated here so `command -v` keeps working if that changes)
+        shell: bash
         run: command -v unzip || choco install unzip --no-progress -y
 
       - name: Run Cross-CI action

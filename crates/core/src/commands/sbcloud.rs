@@ -679,31 +679,14 @@ pub(crate) fn merge3<S: IndexedTree>(
 
     // (the loss check: every version a side changed is in the result, by its data)
     let kept: Vec<&Node> = result.values().filter_map(|(n, _)| n.as_ref()).collect();
-    let mut by_content: HashMap<&Option<Vec<DataId>>, Vec<&Node>> = HashMap::new();
-    for n in &kept {
-        by_content.entry(&n.content).or_default().push(n);
-    }
-    for (p, [b, o, t]) in &tri {
-        for (v, side) in [(o, "ours"), (t, "theirs")] {
-            let Some(v) = v
-                .as_ref()
-                .filter(|v| !v.is_dir() && !same_opt(b.as_ref(), Some(v)))
-            else {
-                continue;
-            };
-            if !by_content
-                .get(&v.content)
-                .is_some_and(|ns| ns.iter().any(|n| same_data(n, v)))
-            {
-                return Err(RusticError::new(
-                    ErrorKind::Internal,
-                    "the merge would drop {side}'s version of `{path}`; nothing was saved",
-                )
-                .attach_context("side", side)
-                .attach_context("path", p.display().to_string())
-                .ask_report());
-            }
-        }
+    if let Some((p, side)) = first_lost(&tri, &kept) {
+        return Err(RusticError::new(
+            ErrorKind::Internal,
+            "the merge would drop {side}'s version of `{path}`; nothing was saved",
+        )
+        .attach_context("side", side)
+        .attach_context("path", p.display().to_string())
+        .ask_report());
     }
 
     let m = TreeModifier::new(be, index, repo.config(), dry_run)?;
@@ -719,6 +702,35 @@ pub(crate) fn merge3<S: IndexedTree>(
     let (id, _) = b.tree(Path::new(""), [base, Some(ours), Some(theirs)])?;
     m.finalize()?;
     Ok((id, conflicts))
+}
+
+/// The loss check: every version a side changed (a leaf other than its base's, directories aside) is among `kept`,
+/// by its data (a copy may differ in name and metadata). Returns the first one missing, as (path, side).
+fn first_lost<'t>(
+    tri: &'t BTreeMap<PathBuf, [Option<Node>; 3]>,
+    kept: &[&Node],
+) -> Option<(&'t PathBuf, &'static str)> {
+    let mut by_content: HashMap<&Option<Vec<DataId>>, Vec<&Node>> = HashMap::new();
+    for n in kept {
+        by_content.entry(&n.content).or_default().push(n);
+    }
+    for (p, [b, o, t]) in tri {
+        for (v, side) in [(o, "ours"), (t, "theirs")] {
+            let Some(v) = v
+                .as_ref()
+                .filter(|v| !v.is_dir() && !same_opt(b.as_ref(), Some(v)))
+            else {
+                continue;
+            };
+            if !by_content
+                .get(&v.content)
+                .is_some_and(|ns| ns.iter().any(|n| same_data(n, v)))
+            {
+                return Some((p, side));
+            }
+        }
+    }
+    None
 }
 
 /// Free names for conflict copies.
@@ -975,4 +987,62 @@ pub(crate) fn diff_trees<S: IndexedTree>(
     };
     out.sort_by_key(key);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, ffi::OsStr, path::PathBuf};
+
+    use super::first_lost;
+    use crate::{
+        Id,
+        backend::node::{Metadata, Node, NodeType},
+        blob::DataId,
+    };
+
+    fn file(name: &str, blob: DataId) -> Node {
+        let mut n = Node::new_node(OsStr::new(name), NodeType::File, Metadata::default());
+        n.content = Some(vec![blob]);
+        n
+    }
+
+    #[test]
+    fn the_loss_check_finds_a_dropped_version() {
+        let (a, o, t) = (
+            DataId::from(Id::random()),
+            DataId::from(Id::random()),
+            DataId::from(Id::random()),
+        );
+        let p = PathBuf::from("v/x");
+        let tri = BTreeMap::from([(
+            p.clone(),
+            [Some(file("x", a)), Some(file("x", o)), Some(file("x", t))],
+        )]);
+        // (both versions kept: nothing lost, even with ours under a copy's name)
+        let (kt, ko) = (file("x", t), file("x.copy", o));
+        assert_eq!(first_lost(&tri, &[&kt, &ko]), None);
+        // (ours dropped, or theirs dropped)
+        assert_eq!(first_lost(&tri, &[&kt]), Some((&p, "ours")));
+        assert_eq!(first_lost(&tri, &[&ko]), Some((&p, "theirs")));
+        // (the base's version isn't a change: an empty result loses only the two changed versions)
+        let kb = file("x", a);
+        assert_eq!(first_lost(&tri, &[&kb]), Some((&p, "ours")));
+    }
+
+    #[test]
+    fn the_loss_check_ignores_unchanged_and_deleted_sides() {
+        let (a, t) = (DataId::from(Id::random()), DataId::from(Id::random()));
+        let p = PathBuf::from("v/x");
+        // (ours deleted x, theirs left it: the merge may drop it)
+        let deleted = BTreeMap::from([(p.clone(), [Some(file("x", a)), None, Some(file("x", a))])]);
+        assert_eq!(first_lost(&deleted, &[]), None);
+        // (ours deleted x, theirs changed it: theirs must be kept)
+        let changed = BTreeMap::from([(p.clone(), [Some(file("x", a)), None, Some(file("x", t))])]);
+        assert_eq!(first_lost(&changed, &[]), Some((&p, "theirs")));
+        let kt = file("x", t);
+        assert_eq!(first_lost(&changed, &[&kt]), None);
+        // (a version kept with other data under the same name doesn't count)
+        let other = file("x", a);
+        assert_eq!(first_lost(&changed, &[&other]), Some((&p, "theirs")));
+    }
 }
