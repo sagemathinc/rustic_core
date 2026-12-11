@@ -1714,6 +1714,16 @@ impl<S: IndexedTree> Repository<S> {
         commands::sbcloud::edit_paths(self, root, edits)
     }
 
+    /// `sb cloud`: the file-level changes from tree `a` (None: empty) to tree `b`, exact renames included; only
+    /// directories whose subtree ids differ are read.
+    ///
+    /// # Errors
+    ///
+    /// * If a tree can't be read.
+    pub fn diff_trees(&self, a: Option<TreeId>, b: TreeId) -> RusticResult<Vec<commands::sbcloud::TreeChange>> {
+        commands::sbcloud::diff_trees(self, a, b)
+    }
+
     /// `sb cloud`: three-way merge of `ours` and `theirs` against `base`, reusing every existing blob; paths changed
     /// differently on both keep theirs at the name and ours at `<name><suffix>`.  Returns the merged root (saved) and
     /// what was done with each conflicting path.  `dry_run`: compute only, save no tree.

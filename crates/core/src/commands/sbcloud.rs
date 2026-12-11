@@ -392,3 +392,39 @@ fn merge_tree<BE: DecryptFullBackend, I: ReadGlobalIndex>(
     }
     m.save_tree(&sorted(out))
 }
+
+
+/// One path's change between two trees.
+#[derive(Debug, Clone)]
+pub enum TreeChange {
+    Added(PathBuf),
+    Removed(PathBuf),
+    Modified(PathBuf),
+    Renamed { from: PathBuf, to: PathBuf },
+}
+
+/// The file-level changes from tree `a` to tree `b`, walking only directories whose subtree ids differ; exact
+/// renames (identical nonempty content, unique) are reported as such.
+pub(crate) fn diff_trees<S: IndexedTree>(repo: &Repository<S>, a: Option<TreeId>, b: TreeId) -> RusticResult<Vec<TreeChange>> {
+    let (be, index) = (repo.dbe(), repo.index());
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    changed_files(be, index, a, Some(b), Path::new(""), &mut removed, &mut added)?;
+    let ren = renames(be, index, a, b)?;
+    let mut out = Vec::new();
+    for (f, t) in &ren {
+        out.push(TreeChange::Renamed { from: f.clone(), to: t.clone() });
+    }
+    for (p, _) in &removed {
+        if ren.iter().any(|(f, _)| f == p) { continue; }
+        if added.iter().any(|(q, _)| q == p) { out.push(TreeChange::Modified(p.clone())); } else { out.push(TreeChange::Removed(p.clone())); }
+    }
+    for (p, _) in &added {
+        if ren.iter().any(|(_, t)| t == p) || removed.iter().any(|(q, _)| q == p) { continue; }
+        out.push(TreeChange::Added(p.clone()));
+    }
+    out.sort_by(|x, y| {
+        let k = |c: &TreeChange| match c { TreeChange::Added(p) | TreeChange::Removed(p) | TreeChange::Modified(p) => p.clone(), TreeChange::Renamed { to, .. } => to.clone() };
+        k(x).cmp(&k(y))
+    });
+    Ok(out)
+}
