@@ -1669,6 +1669,33 @@ impl<S: IndexedTree> Repository<S> {
     ) -> RusticResult<SnapshotFile> {
         commands::merge::merge_snapshots(self, snaps, cmp, snap)
     }
+
+    /// `sb cloud`: apply path edits (remove, replace, add a node) to the tree `root`, reusing every existing blob.
+    /// Returns the new root tree (saved).
+    ///
+    /// # Errors
+    ///
+    /// * If a path has `..`, or edits below a node that isn't a directory, or below a missing directory.
+    pub fn edit_tree_paths(&self, root: TreeId, edits: &[commands::sbcloud::PathEdit]) -> RusticResult<TreeId> {
+        commands::sbcloud::edit_paths(self, root, edits)
+    }
+
+    /// `sb cloud`: three-way merge of `ours` and `theirs` against `base`, reusing every existing blob; paths changed
+    /// differently on both keep theirs at the name and ours at `<name><suffix>`.  Returns the merged root (saved) and
+    /// what was done with each conflicting path.
+    ///
+    /// # Errors
+    ///
+    /// * If a tree can't be read or saved.
+    pub fn merge3_trees(
+        &self,
+        base: Option<TreeId>,
+        ours: TreeId,
+        theirs: TreeId,
+        suffix: &str,
+    ) -> RusticResult<(TreeId, Vec<commands::sbcloud::MergeConflict>)> {
+        commands::sbcloud::merge3(self, base, ours, theirs, suffix)
+    }
 }
 
 impl<S: IndexedIds> Repository<S> {
