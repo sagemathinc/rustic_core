@@ -13,7 +13,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use tempfile::tempdir;
@@ -1331,5 +1331,76 @@ fn merge_property_directory_modes_with_child_changes(set_up_repo: Result<RepoOpe
         assert_eq!(got, want_conflicts, "case {case}");
         repo_open = Some(repo.drop_index());
     }
+    Ok(())
+}
+
+#[rstest]
+fn index_levels_open_from_exact_ids_and_answer_tree_questions_alike() -> Result<()> {
+    use rustic_core::{
+        ConfigOptions, Credentials, KeyOptions, RepositoryBackends, RepositoryOptions,
+        repofile::MasterKey,
+    };
+    // (one in-memory repository, opened afresh at each level with the same key)
+    let be = RepositoryBackends::new(
+        std::sync::Arc::new(rustic_testing::backend::in_memory_backend::InMemoryBackend::new()),
+        None,
+    );
+    let key = MasterKey::new();
+    let open = || -> Result<_> {
+        Ok(Repository::new(&RepositoryOptions::default(), &be)?
+            .open(&Credentials::Masterkey(key.clone()))?)
+    };
+    let repo = Repository::new(&RepositoryOptions::default(), &be)?
+        .init(
+            &Credentials::Masterkey(key.clone()),
+            &KeyOptions::default(),
+            &ConfigOptions::default(),
+        )?
+        .to_indexed_ids()?;
+    let a = tree(&repo, &["x=1", "d/y=2", "d/z=3"])?;
+    let b = tree(&repo, &["x=1", "d/y=22", "w=4"])?;
+    let ids = repo.list_index_ids()?;
+    assert_ne!(ids.len(), 0);
+
+    // (each level from exactly the index files: the diff, a tree question, is the same as with the full index)
+    let full = open()?.to_indexed_from_ids(&ids).context("full")?;
+    let paths = |c: Vec<TreeChange>| c.into_iter().map(|c| format!("{c:?}")).collect::<Vec<_>>();
+    let want = paths(full.diff_trees(Some(a), b).context("full diff")?);
+    assert_ne!(want.len(), 0);
+    let trees = open()?.to_indexed_trees_from_ids(&ids).context("trees")?;
+    assert_eq!(
+        paths(trees.diff_trees(Some(a), b).context("trees diff")?),
+        want
+    );
+    let listed = open()?.to_indexed_trees().context("listed")?;
+    assert_eq!(
+        paths(listed.diff_trees(Some(a), b).context("listed diff")?),
+        want
+    );
+    let idsonly = open()?.to_indexed_ids_from_ids(&ids).context("ids")?;
+    assert_eq!(paths(idsonly.diff_trees(Some(a), b)?), want);
+
+    // (the ids level can back up: the same files again give a tree with the same contents)
+    let again = tree(&idsonly, &["x=1", "d/y=2", "d/z=3"]).context("backup at the ids level")?;
+    // (a repository's index doesn't take in what its own backup wrote: reopen to see the new tree)
+    let reopened = open()?.to_indexed_trees()?;
+    assert_eq!(
+        paths(reopened.diff_trees(Some(a), again)?),
+        Vec::<String>::new()
+    );
+
+    // (an id that names no index file is an error, not an empty index)
+    let missing = "0".repeat(64);
+    assert!(
+        open()?
+            .to_indexed_trees_from_ids(std::slice::from_ref(&missing))
+            .is_err()
+    );
+    assert!(open()?.to_indexed_ids_from_ids(&[missing]).is_err());
+    assert!(
+        open()?
+            .to_indexed_trees_from_ids(&["not hex".into()])
+            .is_err()
+    );
     Ok(())
 }
