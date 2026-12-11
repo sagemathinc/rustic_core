@@ -139,10 +139,12 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
             ParentResult::Racy(recorded) if *recorded == node.content => {
                 debug!("unchanged file (racy, re-read): {}", filename.display());
                 self.summary.files_unmodified += 1;
+                self.summary.files_rehashed += 1;
             }
             ParentResult::Racy(_) => {
                 debug!("changed   file (racy, re-read): {}", filename.display());
                 self.summary.files_changed += 1;
+                self.summary.files_rehashed += 1;
             }
             ParentResult::NotFound => {
                 debug!("new       file: {}", filename.display());
