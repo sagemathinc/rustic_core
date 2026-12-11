@@ -93,6 +93,9 @@ pub(crate) enum ParentResult<T> {
     NotFound,
     /// The parent was found but doesn't match.
     NotMatched,
+    /// The parent file matched on metadata but was recorded at or after `racy_since`, so its file is read again;
+    /// this is its recorded content, to tell an unchanged re-read from a real change.
+    Racy(Option<Vec<crate::blob::DataId>>),
 }
 
 impl<T> ParentResult<T> {
@@ -114,6 +117,7 @@ impl<T> ParentResult<T> {
             Self::Matched(t) => ParentResult::Matched(f(t)),
             Self::NotFound => ParentResult::NotFound,
             Self::NotMatched => ParentResult::NotMatched,
+            Self::Racy(c) => ParentResult::Racy(c),
         }
     }
 }
@@ -389,12 +393,6 @@ impl Parent {
                         && Self::vouches_for_content(false, false, p_node, node);
                 }
 
-                // (racy: recorded within the parent's scan tick, so size and mtime prove nothing)
-                if let Some(racy) = racy_since {
-                    if p_meta.mtime.is_none_or(|m| m >= racy) {
-                        return false;
-                    }
-                }
                 let match_ctime =
                     ignore_ctime || p_meta.ctime.zip(meta.ctime).is_none_or(|(x, y)| x == y);
                 let match_inode = ignore_inode
@@ -409,7 +407,14 @@ impl Parent {
                     && match_inode
             })
             .map_or(ParentResult::NotMatched, |(p_node, _)| {
-                ParentResult::Matched(p_node)
+                // (racy: a file recorded within the parent's scan tick; size and mtime prove nothing, so it is read
+                //  again and its content compared with the recorded one)
+                match racy_since {
+                    Some(racy) if node.is_file() && p_node.meta.mtime.is_none_or(|m| m >= racy) => {
+                        ParentResult::Racy(p_node.content.clone())
+                    }
+                    _ => ParentResult::Matched(p_node),
+                }
             })
     }
 
