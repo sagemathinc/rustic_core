@@ -1333,3 +1333,43 @@ fn merge_property_directory_modes_with_child_changes(set_up_repo: Result<RepoOpe
     }
     Ok(())
 }
+
+// ---- divergent renames (Codex backlog on sagebrush-agent#570): reported as a conflict, both copies kept
+
+fn renamed_both_ways(c: &[MergeConflict]) -> Vec<(String, String, String)> {
+    c.iter()
+        .filter_map(|c| match c {
+            MergeConflict::RenamedBothWays {
+                from,
+                ours_to,
+                theirs_to,
+            } => Some((s(from), s(ours_to), s(theirs_to))),
+            _ => None,
+        })
+        .collect()
+}
+
+#[rstest]
+fn merge_reports_a_file_renamed_two_ways(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, c) = merge3(
+        set_up_repo?,
+        &["x=X", "k=K"],
+        &["y=X", "k=K"],
+        &["z=X", "k=K"],
+    )?;
+    assert_eq!(r, want(&["k=K", "y=X", "z=X"]));
+    assert_eq!(
+        renamed_both_ways(&c),
+        [("x".into(), "y".into(), "z".into())]
+    );
+    // (the same rename on both sides is no conflict)
+    let (r, c) = merge3(
+        set_up_repo_again()?,
+        &["x=X", "k=K"],
+        &["y=X", "k=K"],
+        &["y=X", "k=K"],
+    )?;
+    assert_eq!(r, want(&["k=K", "y=X"]));
+    assert!(renamed_both_ways(&c).is_empty(), "{c:?}");
+    Ok(())
+}

@@ -392,6 +392,16 @@ pub enum MergeConflict {
         /// The side that renamed it: "ours" or "theirs".
         by: &'static str,
     },
+    /// Both sides renamed `from` (identical content), to different paths: both copies are kept, at `ours_to` and
+    /// `theirs_to`.
+    RenamedBothWays {
+        /// The path in the base.
+        from: PathBuf,
+        /// Where ours put it (in the merge).
+        ours_to: PathBuf,
+        /// Where theirs put it (in the merge).
+        theirs_to: PathBuf,
+    },
     /// Both changed the directory's mode, differently: theirs is kept.
     ModeBothChanged {
         /// The directory.
@@ -532,6 +542,17 @@ pub(crate) fn merge3<S: IndexedTree>(
         }
     }
 
+    // (one file renamed by both sides to different paths: both copies are kept, as the plain rules give, and it is a
+    //  conflict, as in git: the two sides disagree about where the file lives)
+    let mut both_ways: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+    if base.is_some() {
+        let rt: BTreeMap<PathBuf, PathBuf> = renames(&d_t).into_iter().collect();
+        for (from, ours_to) in renames(&d_o) {
+            if let Some(theirs_to) = rt.get(&from).filter(|t| **t != ours_to) {
+                both_ways.push((from, ours_to, theirs_to.clone()));
+            }
+        }
+    }
     let renamer: BTreeMap<&PathBuf, Side> =
         followed.iter().map(|(_, to, side)| (to, *side)).collect();
     // (each leaf decided; `result` holds what is at each changed path afterwards, None: nothing)
@@ -649,9 +670,9 @@ pub(crate) fn merge3<S: IndexedTree>(
         });
         moved.push((p, alt, side == Side::Ours));
     }
-    let mut renames_done = Vec::with_capacity(followed.len() + conflicts.len());
-    for (from, to, side) in &followed {
-        let mut to = to.clone();
+    // (where a path is after the file/directory clashes moved things to copy names)
+    let relocate = |to: &Path| -> PathBuf {
+        let mut to = to.to_path_buf();
         for (p, alt, file_moved) in &moved {
             if let Ok(rest) = to.strip_prefix(p) {
                 if rest.as_os_str().is_empty() {
@@ -663,6 +684,11 @@ pub(crate) fn merge3<S: IndexedTree>(
                 }
             }
         }
+        to
+    };
+    let mut renames_done = Vec::with_capacity(followed.len() + conflicts.len());
+    for (from, to, side) in &followed {
+        let to = relocate(to);
         let by = if *side == Side::Ours {
             "ours"
         } else {
@@ -672,6 +698,13 @@ pub(crate) fn merge3<S: IndexedTree>(
             from: from.clone(),
             to,
             by,
+        });
+    }
+    for (from, ours_to, theirs_to) in &both_ways {
+        renames_done.push(MergeConflict::RenamedBothWays {
+            from: from.clone(),
+            ours_to: relocate(ours_to),
+            theirs_to: relocate(theirs_to),
         });
     }
     renames_done.append(&mut conflicts);
