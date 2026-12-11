@@ -100,7 +100,7 @@ fn read(repo: &Full, tree: TreeId) -> Result<BTreeMap<String, String>> {
         if rel.as_os_str().is_empty() {
             continue;
         }
-        let key = rel.to_string_lossy().to_string();
+        let key = slash(rel);
         let (key, val) = if n.is_dir() {
             if items.iter().any(|(q, _)| q != p && q.starts_with(p)) {
                 continue;
@@ -176,10 +176,15 @@ fn renamed(c: &[MergeConflict]) -> Vec<(String, String)> {
 }
 
 fn s(p: &Path) -> String {
-    p.strip_prefix("v")
-        .unwrap_or(p)
-        .to_string_lossy()
-        .to_string()
+    slash(p.strip_prefix("v").unwrap_or(p))
+}
+
+/// A path as the tree stores it, names joined by `/` whatever the platform's separator (Windows writes `\`).
+fn slash(p: &Path) -> String {
+    p.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 // ---- the plain rules
@@ -429,6 +434,8 @@ fn merge_edit_under_a_directory_the_other_side_replaced_keeps_both(
     Ok(())
 }
 
+// (executable bits are Unix permissions: Windows records none)
+#[cfg(unix)]
 #[rstest]
 fn merge_mode_change_is_kept_with_or_without_other_edits(
     set_up_repo: Result<RepoOpen>,
