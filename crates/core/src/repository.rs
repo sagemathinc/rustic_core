@@ -1012,6 +1012,17 @@ impl<S: Open> Repository<S> {
     /// # Errors
     ///
     /// * If the file could not be serialized to json.
+    /// Save one snapshot and return its id (`sb cloud`: the id goes into HEAD).
+    ///
+    /// # Errors
+    ///
+    /// * If the snapshot can't be saved.
+    pub fn save_snapshot(&self, snap: &SnapshotFile) -> RusticResult<SnapshotId> {
+        let mut snap = snap.clone();
+        snap.id = SnapshotId::default();
+        Ok(SnapshotId::from(self.dbe().save_file(&snap)?))
+    }
+
     pub fn save_snapshots(&self, mut snaps: Vec<SnapshotFile>) -> RusticResult<()> {
         for snap in &mut snaps {
             snap.id = SnapshotId::default();
