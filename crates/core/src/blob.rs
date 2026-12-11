@@ -12,7 +12,7 @@ use crate::define_new_id_struct;
 pub(super) mod constants {
     /// The maximum size of pack-part which is read at once from the backend.
     /// (needed to limit the memory size used for large backends)
-    pub(crate) const LIMIT_PACK_READ: u32 = 40 * 1024 * 1024; // 40 MiB
+    pub(crate) const LIMIT_PACK_READ: u32 = 40 * 1024 * 1024; // 40 MiB (also the restore's default `read_limit`)
     /// The maximum size of holes which are still read when repacking
     pub(crate) const MAX_HOLESIZE: u32 = 256 * 1024; // 256 kiB
 }
@@ -187,6 +187,11 @@ impl<T> BlobLocations<T> {
         }
     }
     pub fn can_coalesce(&self, other: &Self) -> bool {
+        self.can_coalesce_within(other, constants::LIMIT_PACK_READ)
+    }
+
+    /// Whether `other` can be read in the same request as `self`, reading at most `limit` bytes.
+    pub fn can_coalesce_within(&self, other: &Self, limit: u32) -> bool {
         // offsets and lengths stem from the index and are not trusted: never coalesce if they overflow
         let (Some(end), Some(other_end)) = (
             self.offset.checked_add(self.length),
@@ -198,7 +203,7 @@ impl<T> BlobLocations<T> {
         // if the blobs are (almost) contiguous and we don't trespass the limit, blobs can be read in one partial read
         other.offset >= end
             && other.offset - end <= constants::MAX_HOLESIZE
-            && other_end - self.offset <= constants::LIMIT_PACK_READ
+            && other_end - self.offset <= limit
     }
 
     pub fn append(mut self, mut other: Self) -> Self {
@@ -222,6 +227,28 @@ impl<T> BlobLocations<T> {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn coalescing_respects_a_given_read_limit() {
+        let bl = |offset, length| {
+            BlobLocations::from_blob_location(
+                BlobLocation {
+                    offset,
+                    length,
+                    uncompressed_length: None,
+                },
+                (),
+            )
+        };
+        // (two contiguous blobs of 50 bytes: one read of 100 within a limit of 100, two reads within 99)
+        assert!(bl(0, 50).can_coalesce_within(&bl(50, 50), 100));
+        assert!(!bl(0, 50).can_coalesce_within(&bl(50, 50), 99));
+        // (the default limit is the old constant)
+        assert_eq!(
+            bl(0, 50).can_coalesce(&bl(50, 50)),
+            bl(0, 50).can_coalesce_within(&bl(50, 50), constants::LIMIT_PACK_READ)
+        );
+    }
 
     #[rstest]
     #[case(12, 123, 0, 123, None)] // second before first

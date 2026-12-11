@@ -67,6 +67,16 @@ pub struct RestoreOptions {
     /// Restore sparse files
     #[cfg_attr(feature = "clap", clap(long))]
     pub sparse: Option<SparseRestore>,
+
+    /// How many packs to read at once (default 20). With `read_limit`, this bounds the restore's memory: each reader
+    /// holds one read and the blobs it decrypts.
+    #[cfg_attr(feature = "clap", clap(long, value_name = "N"))]
+    pub reader_threads: Option<usize>,
+
+    /// The most bytes read from a pack in one request (default 40 MiB): adjacent blobs are read together up to this.
+    /// A blob larger than it is still read whole.
+    #[cfg_attr(feature = "clap", clap(long, value_name = "BYTES"))]
+    pub read_limit: Option<u32>,
 }
 
 #[derive(Serialize, Default, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +158,11 @@ pub(crate) fn restore_repository<S: IndexedTree>(
         file_infos.r,
         file_infos.restore_size,
         opts.sparse.unwrap_or_default(),
+        opts.reader_threads
+            .unwrap_or(constants::MAX_READER_THREADS_NUM)
+            .max(1),
+        opts.read_limit
+            .unwrap_or(crate::blob::constants::LIMIT_PACK_READ),
     )?;
 
     let p = repo.progress_spinner("setting metadata...");
@@ -554,11 +569,11 @@ struct PackInfo {
 impl PackInfo {
     #[allow(clippy::result_large_err)]
     /// coalesce two `PackInfo` if possible
-    fn coalesce(self, other: Self) -> Result<Self, (Self, Self)> {
+    fn coalesce(self, other: Self, read_limit: u32) -> Result<Self, (Self, Self)> {
         if self.pack_id == other.pack_id // if the pack is identical
            && self.from_file.is_none() // and we don't read from a present file
            // and the blobs can be coalesced
-           && self.locations.can_coalesce(&other.locations)
+           && self.locations.can_coalesce_within(&other.locations, read_limit)
         {
             Ok(Self {
                 pack_id: self.pack_id,
@@ -589,7 +604,11 @@ impl PackInfo {
 ///
 /// * If the length of a file could not be set.
 /// * If the restore failed.
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::result_large_err
+)]
 fn restore_contents<S: Open>(
     repo: &Repository<S>,
     dest: &LocalDestination,
@@ -598,6 +617,8 @@ fn restore_contents<S: Open>(
     restore_info: RestoreInfo,
     restore_size: u64,
     sparse: SparseRestore,
+    threads: usize,
+    read_limit: u32,
 ) -> RusticResult<()> {
     let be = repo.dbe();
 
@@ -641,11 +662,9 @@ fn restore_contents<S: Open>(
                 locations: BlobLocations::from_blob_location(bl, name_dests),
             }
         })
-        // optimize reading from backend by reading many blobs in a row
-        .coalesce(PackInfo::coalesce)
+        // optimize reading from backend by reading many blobs in a row, up to `read_limit` bytes per read
+        .coalesce(|a, b| a.coalesce(b, read_limit))
         .collect();
-
-    let threads = constants::MAX_READER_THREADS_NUM;
 
     let pool = ThreadPoolBuilder::new()
         .num_threads(threads)
