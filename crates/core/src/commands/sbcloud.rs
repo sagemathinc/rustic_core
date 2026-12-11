@@ -159,8 +159,10 @@ pub(crate) fn merge3<S: IndexedTree>(
     ours: TreeId,
     theirs: TreeId,
     suffix: &str,
+    dry_run: bool,
 ) -> RusticResult<(TreeId, Vec<MergeConflict>)> {
-    let m = TreeModifier::new(repo.dbe(), repo.index(), repo.config(), false)?;
+    // (dry_run: compute the merge and its conflicts, save nothing)
+    let m = TreeModifier::new(repo.dbe(), repo.index(), repo.config(), dry_run)?;
     let mut conflicts = Vec::new();
     let id = merge_tree(repo.dbe(), repo.index(), &m, base, ours, theirs, suffix, Path::new(""), &mut conflicts)?;
     m.finalize()?;

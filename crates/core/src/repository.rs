@@ -1693,7 +1693,7 @@ impl<S: IndexedTree> Repository<S> {
 
     /// `sb cloud`: three-way merge of `ours` and `theirs` against `base`, reusing every existing blob; paths changed
     /// differently on both keep theirs at the name and ours at `<name><suffix>`.  Returns the merged root (saved) and
-    /// what was done with each conflicting path.
+    /// what was done with each conflicting path.  `dry_run`: compute only, save no tree.
     ///
     /// # Errors
     ///
@@ -1704,8 +1704,9 @@ impl<S: IndexedTree> Repository<S> {
         ours: TreeId,
         theirs: TreeId,
         suffix: &str,
+        dry_run: bool,
     ) -> RusticResult<(TreeId, Vec<commands::sbcloud::MergeConflict>)> {
-        commands::sbcloud::merge3(self, base, ours, theirs, suffix)
+        commands::sbcloud::merge3(self, base, ours, theirs, suffix, dry_run)
     }
 }
 
