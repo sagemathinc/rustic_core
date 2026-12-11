@@ -36,6 +36,8 @@ pub struct Parent {
     /// or below such a directory: nothing from the parent applies.
     below_boundary: bool,
     /// Ignore ctime when comparing nodes.
+    /// Parent nodes with a recorded mtime at or after this are never matched (racy files: `ParentOptions::racy_since`).
+    racy_since: Option<Timestamp>,
     ignore_ctime: bool,
     /// Ignore inode number when comparing nodes.
     ignore_inode: bool,
@@ -91,6 +93,9 @@ pub(crate) enum ParentResult<T> {
     NotFound,
     /// The parent was found but doesn't match.
     NotMatched,
+    /// The parent file matched on metadata but was recorded at or after `racy_since`, so its file is read again;
+    /// this is its recorded content, to tell an unchanged re-read from a real change.
+    Racy(Option<Vec<crate::blob::DataId>>),
 }
 
 impl<T> ParentResult<T> {
@@ -112,6 +117,7 @@ impl<T> ParentResult<T> {
             Self::Matched(t) => ParentResult::Matched(f(t)),
             Self::NotFound => ParentResult::NotFound,
             Self::NotMatched => ParentResult::NotMatched,
+            Self::Racy(c) => ParentResult::Racy(c),
         }
     }
 }
@@ -133,6 +139,7 @@ impl Parent {
     ///   files with a ctime before this cutoff were written by the restore.
     /// * `detect_moves` - Find a moved directory's parent trees by its inode,
     ///   with at most this many entries in the directory index.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         be: &impl DecryptReadBackend,
         index: &impl ReadGlobalIndex,
@@ -140,6 +147,7 @@ impl Parent {
         ignore_ctime: bool,
         ignore_inode: bool,
         restored_before: Option<Timestamp>,
+        racy_since: Option<Timestamp>,
         detect_moves: Option<usize>,
     ) -> Self {
         // if tree_id is given, try to load tree from backend.
@@ -172,6 +180,7 @@ impl Parent {
             ignore_ctime,
             ignore_inode,
             restored_before,
+            racy_since,
             detect_moves,
             dir_inodes: None,
             last_vouch: Vouch::Nothing,
@@ -363,6 +372,7 @@ impl Parent {
         let restored = self.restored_unchanged(node);
         let ignore_ctime = self.ignore_ctime || restored;
         let ignore_inode = self.ignore_inode || restored;
+        let racy_since = self.racy_since;
 
         // a node on another filesystem than the backup root (see `set_dir`)
         if node.is_other_filesystem() {
@@ -398,7 +408,14 @@ impl Parent {
                     && match_inode
             })
             .map_or(ParentResult::NotMatched, |(p_node, _)| {
-                ParentResult::Matched(p_node)
+                // (racy: a file recorded within the parent's scan tick; size and mtime prove nothing, so it is read
+                //  again and its content compared with the recorded one)
+                match racy_since {
+                    Some(racy) if node.is_file() && p_node.meta.mtime.is_none_or(|m| m >= racy) => {
+                        ParentResult::Racy(p_node.content.clone())
+                    }
+                    _ => ParentResult::Matched(p_node),
+                }
             })
     }
 
@@ -623,6 +640,7 @@ mod tests {
             ignore_ctime: false,
             ignore_inode,
             restored_before: None,
+            racy_since: None,
             detect_moves: None,
             dir_inodes: None,
             last_vouch: Vouch::Nothing,

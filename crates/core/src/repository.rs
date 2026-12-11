@@ -1003,6 +1003,17 @@ impl<S: Open> Repository<S> {
         Ok(())
     }
 
+    /// Save one snapshot and return its id (`sb cloud`: the id goes into HEAD).
+    ///
+    /// # Errors
+    ///
+    /// * If the snapshot can't be saved.
+    pub fn save_snapshot(&self, snap: &SnapshotFile) -> RusticResult<SnapshotId> {
+        let mut snap = snap.clone();
+        snap.id = SnapshotId::default();
+        Ok(SnapshotId::from(self.dbe().save_file(&snap)?))
+    }
+
     /// Save the given snapshots to the repository.
     ///
     /// # Arguments
@@ -1116,6 +1127,47 @@ impl<S: Open> Repository<S> {
     pub fn to_indexed(self) -> RusticResult<Repository<IndexedFullStatus>> {
         let index = GlobalIndex::new(self.dbe(), &self.progress_counter(""))?;
         Ok(self.into_indexed_with_index(index))
+    }
+
+    /// `sb cloud`: like `to_indexed()`, but from exactly the index files `ids` (hex), with no listing of `index/`.
+    ///
+    /// The ids are trusted: they must name index files that exist now, such as the ones recorded together with the
+    /// snapshot being read. With a cache, an index file served from it isn't checked against the backend, because
+    /// that check is the listing this call avoids (a listing is also what drops stale files from the cache). So a
+    /// cached copy of an index file that a prune has since deleted still opens, and reading a blob from one of its
+    /// pruned packs then fails. A caller that can't be sure its ids are current reopens with `to_indexed()` when a
+    /// read fails.
+    ///
+    /// # Errors
+    ///
+    /// * If an id is malformed, or an index file that isn't cached can't be read.
+    pub fn to_indexed_from_ids(
+        self,
+        ids: &[String],
+    ) -> RusticResult<Repository<IndexedFullStatus>> {
+        let ids = ids
+            .iter()
+            .map(|s| {
+                s.parse::<crate::Id>()
+                    .map(crate::repofile::indexfile::IndexId::from)
+            })
+            .collect::<RusticResult<Vec<_>>>()?;
+        let index = GlobalIndex::from_ids(self.dbe(), ids, &self.progress_counter(""))?;
+        Ok(self.into_indexed_with_index(index))
+    }
+
+    /// `sb cloud`: the ids (hex) of the index files in the repository now (one listing of `index/`).
+    ///
+    /// # Errors
+    ///
+    /// * If listing fails.
+    pub fn list_index_ids(&self) -> RusticResult<Vec<String>> {
+        Ok(self
+            .dbe()
+            .list(FileType::Index)?
+            .into_iter()
+            .map(|id| id.to_hex().to_string())
+            .collect())
     }
 
     /// Turn the repository into the `IndexedFull` state by reading and storing the index
@@ -1668,6 +1720,61 @@ impl<S: IndexedTree> Repository<S> {
         snap: SnapshotFile,
     ) -> RusticResult<SnapshotFile> {
         commands::merge::merge_snapshots(self, snaps, cmp, snap)
+    }
+
+    /// `sb cloud`: apply path edits (remove, replace, add a node) to the tree `root`, reusing every existing blob.
+    /// Returns the new root tree (saved).
+    ///
+    /// # Errors
+    ///
+    /// * If a path isn't relative (a root, `..` or a prefix) or is the root itself.
+    /// * If two edits overlap: one path twice, or a path and one below it.
+    /// * If an inserted file names a data blob, or an inserted directory a tree, that the index doesn't have.
+    /// * If an edit is below a node that isn't a directory, or below a missing directory.
+    pub fn edit_tree_paths(
+        &self,
+        root: TreeId,
+        edits: &[commands::sbcloud::PathEdit],
+    ) -> RusticResult<TreeId> {
+        commands::sbcloud::edit_paths(self, root, edits)
+    }
+
+    /// `sb cloud`: the changes from tree `a` (None: empty) to tree `b`, leaf by leaf (files, symlinks and the like,
+    /// and empty directories), so a file replaced by a directory is a removal and additions; exact renames included.
+    /// Only directories whose subtree ids differ are read.
+    ///
+    /// # Errors
+    ///
+    /// * If a tree can't be read.
+    pub fn diff_trees(
+        &self,
+        a: Option<TreeId>,
+        b: TreeId,
+    ) -> RusticResult<Vec<commands::sbcloud::TreeChange>> {
+        commands::sbcloud::diff_trees(self, a, b)
+    }
+
+    /// `sb cloud`: three-way merge of `ours` and `theirs` against `base`, leaf by leaf, reusing every existing blob.
+    /// A leaf changed differently on both keeps theirs at the name and ours at `<name><suffix>` (or the first free
+    /// `<name><suffix>-N`); where a file and a directory claim one name, theirs keeps it and ours moves the same way.
+    /// Exact renames on one side carry the other side's edit along.  Every version either side changed ends up in the
+    /// result, or the merge refuses before saving anything.  Returns the merged root and what was done with each
+    /// conflicting or renamed path.  `dry_run`: compute only, save no tree.
+    ///
+    /// # Errors
+    ///
+    /// * If `suffix` is empty or holds `/` or NUL.
+    /// * If a tree can't be read or saved.
+    /// * If the merge would drop a changed version (an internal error: nothing is saved).
+    pub fn merge3_trees(
+        &self,
+        base: Option<TreeId>,
+        ours: TreeId,
+        theirs: TreeId,
+        suffix: &str,
+        dry_run: bool,
+    ) -> RusticResult<(TreeId, Vec<commands::sbcloud::MergeConflict>)> {
+        commands::sbcloud::merge3(self, base, ours, theirs, suffix, dry_run)
     }
 }
 

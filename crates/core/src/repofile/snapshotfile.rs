@@ -179,6 +179,11 @@ pub struct SnapshotSummary {
     /// Changed files compared to the last (i.e. parent) snapshot
     pub files_changed: u64,
 
+    /// Files re-read and hashed because their parent match couldn't be trusted (`ParentOptions::racy_since`),
+    /// changed or not (`sb cloud`; absent from other tools' snapshots)
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub files_rehashed: u64,
+
     /// Unchanged files compared to the last (i.e. parent) snapshot
     pub files_unmodified: u64,
 
@@ -276,6 +281,7 @@ impl Default for SnapshotSummary {
             files_new: Default::default(),
             files_changed: Default::default(),
             files_unmodified: Default::default(),
+            files_rehashed: Default::default(),
             total_files_processed: Default::default(),
             total_bytes_processed: Default::default(),
             dirs_new: Default::default(),
