@@ -1373,3 +1373,32 @@ fn merge_reports_a_file_renamed_two_ways(set_up_repo: Result<RepoOpen>) -> Resul
     assert!(renamed_both_ways(&c).is_empty(), "{c:?}");
     Ok(())
 }
+
+#[rstest]
+fn merge_reports_where_a_two_way_rename_ended_up(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (ours renamed x to y, where theirs added another y: ours' copy is at y.copy, and the report says so)
+    let (r, c) = merge3(
+        set_up_repo?,
+        &["x=X", "k=K"],
+        &["y=X", "k=K"],
+        &["z=X", "y=Y", "k=K"],
+    )?;
+    assert_eq!(r, want(&["k=K", "y=Y", "y.copy=X", "z=X"]));
+    assert_eq!(
+        renamed_both_ways(&c),
+        [("x".into(), "y.copy".into(), "z".into())]
+    );
+    // (the mirror: theirs' target z collides with a z ours added; theirs keeps the name, so theirs_to stays z)
+    let (r, c) = merge3(
+        set_up_repo_again()?,
+        &["x=X", "k=K"],
+        &["y=X", "z=Z", "k=K"],
+        &["z=X", "k=K"],
+    )?;
+    assert_eq!(r, want(&["k=K", "y=X", "z=X", "z.copy=Z"]));
+    assert_eq!(
+        renamed_both_ways(&c),
+        [("x".into(), "y".into(), "z".into())]
+    );
+    Ok(())
+}

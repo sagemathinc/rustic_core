@@ -700,10 +700,17 @@ pub(crate) fn merge3<S: IndexedTree>(
             by,
         });
     }
+    // (ours' copy of a path both sides changed is at its conflict copy's name: the BothChanged entries say where)
+    let copy_of = |p: &Path| -> Option<PathBuf> {
+        conflicts.iter().find_map(|c| match c {
+            MergeConflict::BothChanged { path, ours_at } if path == p => Some(ours_at.clone()),
+            _ => None,
+        })
+    };
     for (from, ours_to, theirs_to) in &both_ways {
         renames_done.push(MergeConflict::RenamedBothWays {
             from: from.clone(),
-            ours_to: relocate(ours_to),
+            ours_to: copy_of(ours_to).unwrap_or_else(|| relocate(ours_to)),
             theirs_to: relocate(theirs_to),
         });
     }
