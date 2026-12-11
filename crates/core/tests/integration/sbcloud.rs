@@ -880,3 +880,107 @@ fn merge_property_random_directory_modes(set_up_repo: Result<RepoOpen>) -> Resul
     }
     Ok(())
 }
+
+// ---- item 4, the ruling: a directory's mode is decided whatever happened to its contents
+
+fn mode_conflicts(c: &[MergeConflict]) -> Vec<String> {
+    c.iter()
+        .filter_map(|c| match c {
+            MergeConflict::ModeBothChanged { path } => Some(s(path)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[rstest]
+fn merge_directory_mode_survives_the_other_side_emptying_it(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let mk = |spec: &[&str], mode: u32| -> Result<TreeId> {
+        let dir = tempdir()?;
+        write(dir.path(), spec)?;
+        set_dir_mode(&dir.path().join("d"), mode)?;
+        tree_of_dir(&ids, dir.path())
+    };
+    let b = mk(&["d/a=A", "k=K"], 0o775)?;
+    // (ours changed d's mode; theirs emptied d)
+    let (o1, t1) = (mk(&["d/a=A", "k=K"], 0o700)?, mk(&["d/", "k=K"], 0o775)?);
+    // (both changed d's mode, differently; theirs also emptied it)
+    let (o2, t2) = (mk(&["d/a=A", "k=K"], 0o700)?, mk(&["d/", "k=K"], 0o750)?);
+    // (ours emptied d and changed its mode; theirs left d alone)
+    let (o3, t3) = (mk(&["d/", "k=K"], 0o700)?, mk(&["d/a=A", "k=K"], 0o775)?);
+    let repo = ids.to_indexed()?;
+    let (id1, c1) = repo.merge3_trees(Some(b), o1, t1, ".copy", false)?;
+    let (id2, c2) = repo.merge3_trees(Some(b), o2, t2, ".copy", false)?;
+    let (id3, c3) = repo.merge3_trees(Some(b), o3, t3, ".copy", false)?;
+    let repo = repo.to_indexed()?;
+    assert_eq!(read(&repo, id1)?, want(&["d/", "k=K"]));
+    assert_eq!(dir_mode(&repo, id1, "v/d")?, 0o700);
+    assert!(c1.is_empty(), "{c1:?}");
+    assert_eq!(read(&repo, id2)?, want(&["d/", "k=K"]));
+    assert_eq!(dir_mode(&repo, id2, "v/d")?, 0o750, "both changed: theirs");
+    assert_eq!(mode_conflicts(&c2), ["d"]);
+    assert_eq!(read(&repo, id3)?, want(&["d/", "k=K"]));
+    assert_eq!(dir_mode(&repo, id3, "v/d")?, 0o700);
+    assert!(c3.is_empty(), "{c3:?}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn merge_property_directory_modes_with_child_changes(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (d and d/p0..d/p2: per side, each directory gets a random mode and a random change to its contents: kept,
+    //  emptied, or a file added. No side deletes a directory, so each is in the result, with the three-way mode for
+    //  that directory alone, and a reported conflict exactly when both sides changed it differently.)
+    const M: [u32; 4] = [0o700, 0o750, 0o755, 0o775];
+    const DIRS: [&str; 4] = ["d", "d/p0", "d/p1", "d/p2"];
+    let mut rng = Lcg(43);
+    let mut repo_open = Some(set_up_repo?);
+    for case in 0..16 {
+        let ids = repo_open.take().expect("a repository").to_indexed_ids()?;
+        let base_m: Vec<u32> = DIRS.iter().map(|_| M[rng.next(4) as usize]).collect();
+        let side_m = |rng: &mut Lcg| -> Vec<u32> { base_m.iter().map(|&m| if rng.next(2) == 0 { m } else { M[rng.next(4) as usize] }).collect() };
+        let (ours_m, theirs_m) = (side_m(&mut rng), side_m(&mut rng));
+        let mut trees = Vec::new();
+        for (k, modes) in [&base_m, &ours_m, &theirs_m].into_iter().enumerate() {
+            let mut spec: Vec<String> = Vec::new();
+            for i in 0..3 {
+                // (0: keep x; 1: empty the directory; 2: keep x and add a file of this side)
+                match if k == 0 { 0 } else { rng.next(3) } {
+                    0 => spec.push(format!("d/p{i}/x=X")),
+                    1 => spec.push(format!("d/p{i}/")),
+                    _ => {
+                        spec.push(format!("d/p{i}/x=X"));
+                        spec.push(format!("d/p{i}/new{k}=N{k}"));
+                    }
+                }
+            }
+            let dir = tempdir()?;
+            write(dir.path(), &spec.iter().map(String::as_str).collect::<Vec<_>>())?;
+            for (d, m) in DIRS.iter().zip(modes.iter()).rev() {
+                set_dir_mode(&dir.path().join(d), *m)?;
+            }
+            trees.push(tree_of_dir(&ids, dir.path())?);
+            for d in DIRS {
+                set_dir_mode(&dir.path().join(d), 0o755)?;
+            }
+        }
+        let repo = ids.to_indexed()?;
+        let (id, c) = repo.merge3_trees(Some(trees[0]), trees[1], trees[2], ".copy", false)?;
+        let repo = repo.to_indexed()?;
+        let mut want_conflicts = Vec::new();
+        for (i, d) in DIRS.iter().enumerate() {
+            let (b, o, t) = (base_m[i], ours_m[i], theirs_m[i]);
+            let want_mode = if o == b { t } else if t == b { o } else { t };
+            if o != b && t != b && o != t {
+                want_conflicts.push((*d).to_string());
+            }
+            assert_eq!(dir_mode(&repo, id, &format!("v/{d}"))?, want_mode, "case {case}: {d} (base {b:o}, ours {o:o}, theirs {t:o})");
+        }
+        let mut got = mode_conflicts(&c);
+        got.sort();
+        assert_eq!(got, want_conflicts, "case {case}");
+        repo_open = Some(repo.drop_index());
+    }
+    Ok(())
+}

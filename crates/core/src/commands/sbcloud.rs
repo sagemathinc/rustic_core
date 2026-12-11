@@ -195,9 +195,10 @@ fn edit_tree<BE: DecryptFullBackend, I: ReadGlobalIndex>(
 // ---- leaves
 
 /// Whether two leaves hold the same thing: type (with a symlink's target or a device's id), file content, subtree,
-/// and permission bits.  Times, owner and inode don't count: a file touched but not changed is the same file.
+/// and a file's permission bits.  Times, owner and inode don't count: a file touched but not changed is the same file.
 fn same(a: &Node, b: &Node) -> bool {
-    a.node_type == b.node_type && a.content == b.content && a.subtree == b.subtree && a.meta.mode == b.meta.mode
+    // (a directory's mode is merged on its own, see `merge3`: an empty directory is the same leaf whatever its mode)
+    a.node_type == b.node_type && a.content == b.content && a.subtree == b.subtree && (a.meta.mode == b.meta.mode || a.is_dir())
 }
 
 fn same_opt(a: Option<&Node>, b: Option<&Node>) -> bool {
@@ -248,8 +249,8 @@ impl<BE: DecryptFullBackend, I: ReadGlobalIndex> Walk<'_, BE, I> {
         Ok(None)
     }
 
-    /// The leaves that differ between `a` and `b` into `out`, and the directories (nonempty on both sides) whose mode
-    /// differs into `dirs`.
+    /// The leaves that differ between `a` and `b` into `out`, and the directories (a directory on both sides, empty
+    /// or not) whose mode differs into `dirs`.
     fn changes(&self, a: Option<TreeId>, b: Option<TreeId>, at: &Path, out: &mut Changes, dirs: &mut Changes) -> RusticResult<()> {
         if a == b {
             return Ok(());
@@ -264,7 +265,7 @@ impl<BE: DecryptFullBackend, I: ReadGlobalIndex> Walk<'_, BE, I> {
                 let _ = out.insert(path.clone(), (la.cloned(), lb.cloned()));
             }
             let (sa, sb) = (self.sub(na), self.sub(nb));
-            if let (Some(_), Some(_), Some(x), Some(y)) = (sa, sb, na, nb) {
+            if let (Some(x), Some(y)) = (na.filter(|n| n.is_dir()), nb.filter(|n| n.is_dir())) {
                 if x.meta.mode != y.meta.mode {
                     let _ = dirs.insert(path.clone(), (Some(x.clone()), Some(y.clone())));
                 }
@@ -310,6 +311,8 @@ pub enum MergeConflict {
     DeletedVsChanged { path: PathBuf, kept: &'static str },
     /// A side renamed `from` to `to` (identical content), and the other side's edit of `from` followed it to `to`.
     Renamed { from: PathBuf, to: PathBuf, by: &'static str },
+    /// Both changed the directory's mode, differently: theirs is kept.
+    ModeBothChanged { path: PathBuf },
 }
 
 /// A node the merge takes from ours.  The merged tree is theirs' everywhere else (untouched nodes are theirs'), and a
@@ -357,13 +360,21 @@ pub(crate) fn merge3<S: IndexedTree>(
     let (mut d_o, mut d_t, mut m_o, mut m_t) = (Changes::new(), Changes::new(), Changes::new(), Changes::new());
     w.changes(base, Some(ours), Path::new(""), &mut d_o, &mut m_o)?;
     w.changes(base, Some(theirs), Path::new(""), &mut d_t, &mut m_t)?;
-    // (directory modes, three-way per directory: theirs, unless only ours changed it)
+    // (directory modes, three-way per directory, whatever happened to its contents: a change on one side wins; two
+    //  different changes are a conflict, decided for theirs and reported, as for a file)
     let mode = |n: &Option<Node>| n.as_ref().and_then(|n| n.meta.mode);
     let mut modes: BTreeMap<PathBuf, Option<u32>> = BTreeMap::new();
+    let mut mode_conflicts = Vec::new();
     for p in m_o.keys().chain(m_t.keys()) {
-        let b = m_o.get(p).or_else(|| m_t.get(p)).map_or(None, |(b, _)| mode(b));
+        if modes.contains_key(p) {
+            continue;
+        }
+        let b = m_o.get(p).or_else(|| m_t.get(p)).and_then(|(b, _)| mode(b));
         let o = m_o.get(p).map_or(b, |(_, o)| mode(o));
         let t = m_t.get(p).map_or(b, |(_, t)| mode(t));
+        if o != b && t != b && o != t {
+            mode_conflicts.push(MergeConflict::ModeBothChanged { path: p.clone() });
+        }
         let _ = modes.insert(p.clone(), if o == b { t } else if t == b { o } else { t });
     }
 
@@ -401,7 +412,7 @@ pub(crate) fn merge3<S: IndexedTree>(
 
     let renamer: BTreeMap<&PathBuf, Side> = followed.iter().map(|(_, to, side)| (to, *side)).collect();
     // (each leaf decided; `result` holds what is at each changed path afterwards, None: nothing)
-    let mut conflicts = Vec::new();
+    let mut conflicts = mode_conflicts;
     let mut result: BTreeMap<PathBuf, (Option<Node>, Side)> = BTreeMap::new();
     let mut copies: Vec<(PathBuf, Node)> = Vec::new();
     for (p, [b, o, t]) in &tri {
@@ -638,7 +649,13 @@ impl<BE: DecryptFullBackend, I: ReadGlobalIndex> Build<'_, BE, I> {
             let q = at.join(&name);
             let (nb, no, nt) = (tb.get(&name), to.get(&name), tt.get(&name));
             if let Some((Some(n), _)) = decided(&q) {
-                out.push(renamed(n, &name));
+                let mut n = renamed(n, &name);
+                if n.is_dir() {
+                    if let Some(m) = self.modes.get(&q) {
+                        n.meta.mode = *m;
+                    }
+                }
+                out.push(n);
                 continue;
             }
             if self.decided_below(&q) || self.mode_below(&q) {
