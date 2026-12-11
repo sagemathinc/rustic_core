@@ -69,6 +69,12 @@ pub struct RestoreOptions {
     pub sparse: Option<SparseRestore>,
 }
 
+/// Called by [`crate::Repository::restore_recording`] once per regular file, after its metadata is settled.
+///
+/// Called with its path relative to the destination, its node, and whether the restore read or wrote it (false:
+/// trusted on size and mtime, and its metadata already matched, so it wasn't touched).
+pub type OnFileFn<'a> = dyn FnMut(&std::path::Path, &Node, bool) + 'a;
+
 /// Decides whether an existing file whose size and mtime match its node is trusted (not read).
 ///
 /// Called with the file's path relative to the destination, its node, and the open file's metadata; false makes the
@@ -144,6 +150,7 @@ pub(crate) fn restore_repository<S: IndexedTree>(
     opts: RestoreOptions,
     node_streamer: impl Iterator<Item = RusticResult<(PathBuf, Node)>>,
     dest: &LocalDestination,
+    on_file: Option<&mut OnFileFn<'_>>,
 ) -> RusticResult<()> {
     repo.warm_up_wait(file_infos.to_packs().into_iter())?;
     restore_contents(
@@ -157,7 +164,14 @@ pub(crate) fn restore_repository<S: IndexedTree>(
     )?;
 
     let p = repo.progress_spinner("setting metadata...");
-    restore_metadata(node_streamer, &file_infos.hardlink_candidates, opts, dest)?;
+    let read: std::collections::BTreeSet<&PathBuf> = file_infos.names.iter().collect();
+    restore_metadata(
+        node_streamer,
+        &file_infos.hardlink_candidates,
+        opts,
+        dest,
+        on_file.map(|f| (&read, f)),
+    )?;
     p.finish();
 
     Ok(())
@@ -443,14 +457,17 @@ fn restore_metadata(
     hardlink_candidates: &BTreeMap<HardlinkKey, PathBuf>,
     opts: RestoreOptions,
     dest: &LocalDestination,
+    mut recording: Option<(&std::collections::BTreeSet<&PathBuf>, &mut OnFileFn<'_>)>,
 ) -> RusticResult<()> {
     let mut dir_stack = Vec::new();
     while let Some((path, node)) = node_streamer.next().transpose()? {
+        let mut linked = false;
         // Create hardlink directly, if this is one.
         if let Some(key) = hardlink_key(&node)
             && let Some(canonical) = hardlink_candidates.get(&key)
             && canonical != &path
         {
+            linked = true;
             debug!(
                 "restoring hardlink {} -> {}",
                 path.display(),
@@ -479,6 +496,20 @@ fn restore_metadata(
                 }
                 // push current path to the stack
                 dir_stack.push((path, node));
+            }
+            NodeType::File if recording.is_some() => {
+                let (read, on_file) = recording.as_mut().unwrap();
+                // (a file the restore read or wrote, or a hardlink it made, counts as read)
+                let was_read = linked || read.contains(&path);
+                let uid_gid = !opts.no_ownership && opts.numeric_id;
+                let owner_irrelevant = opts.no_ownership || opts.numeric_id;
+                if was_read
+                    || !owner_irrelevant
+                    || !dest.file_metadata_matches(&path, &node, uid_gid)
+                {
+                    set_metadata(dest, opts, &path, &node)?;
+                }
+                on_file(&path, &node, was_read);
             }
             _ => set_metadata(dest, opts, &path, &node)?,
         }
@@ -967,6 +998,36 @@ impl RestorePlan {
             .dedup()
             .collect()
     }
+}
+
+/// Whether the file at `path` (relative to `dest`) holds exactly `node`'s content: its size, then each blob's hash.
+pub(crate) fn file_matches_node<S: IndexedFull>(
+    repo: &Repository<S>,
+    dest: &LocalDestination,
+    path: &std::path::Path,
+    node: &Node,
+) -> RusticResult<bool> {
+    let Some(file) = dest.get_matching_file(path, node.meta.size) else {
+        return Ok(false);
+    };
+    let mut file = crate::backend::source_reader::SourceReader::<std::fs::File>::file(file)
+        .map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to open a file to verify.",
+                err,
+            )
+        })?;
+    let mut zero_hash = None;
+    let mut pos = 0;
+    for id in node.content.iter().flatten() {
+        let length: u64 = repo.get_index_entry(id)?.location.data_length().into();
+        if !blob_matches_with_holes(id, length, &mut file, &mut zero_hash)? {
+            return Ok(false);
+        }
+        pos += length;
+    }
+    Ok(pos == node.meta.size)
 }
 
 /// Verify discovered holes by their zero-content hash, without reading their logical bytes.

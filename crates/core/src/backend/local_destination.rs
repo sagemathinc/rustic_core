@@ -451,6 +451,54 @@ impl LocalDestination {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[allow(clippy::unused_self)]
+    /// Whether `item`'s metadata already matches `node` (unknown on Windows: false, so it is always set).
+    pub(crate) fn file_metadata_matches(
+        &self,
+        _item: impl AsRef<Path>,
+        _node: &Node,
+        _uid_gid: bool,
+    ) -> bool {
+        false
+    }
+
+    #[cfg(not(windows))]
+    /// Whether the regular file `item` (relative to the base path) already has `node`'s permissions and mtime, and
+    /// (with `uid_gid`) its numeric owner, so that setting its metadata would change nothing but its ctime. Extended
+    /// attributes aren't compared: a node with any is never reported as matching.
+    pub(crate) fn file_metadata_matches(
+        &self,
+        item: impl AsRef<Path>,
+        node: &Node,
+        uid_gid: bool,
+    ) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if !node.is_file() || !node.meta.extended_attributes.is_empty() {
+            return false;
+        }
+        let Ok(filename) = self.path(item) else {
+            return false;
+        };
+        let Ok(md) = fs::symlink_metadata(filename) else {
+            return false;
+        };
+        let mode_ok = node
+            .meta
+            .mode
+            .is_none_or(|m| md.permissions().mode() & 0o7777 == map_mode_from_go(m) & 0o7777);
+        let mtime_ok = node.meta.mtime.is_none_or(|t| {
+            md.modified()
+                .ok()
+                .and_then(|m| jiff::Timestamp::try_from(m).ok())
+                == Some(t)
+        });
+        let owner_ok = !uid_gid
+            || (node.meta.uid.is_none_or(|u| u == md.uid())
+                && node.meta.gid.is_none_or(|g| g == md.gid()));
+        md.is_file() && mode_ok && mtime_ok && owner_ok
+    }
+
     #[cfg(not(windows))]
     /// Set permissions for `item` (relative to the base path) from `node`
     ///
