@@ -108,10 +108,11 @@ pub struct ParentOptions {
     /// Racy files (git's "racy git" rule, for `sb cloud`): a parent node whose recorded mtime is at or after
     /// TIME is never trusted, so its file is read and hashed again (deduplication keeps an unchanged one from being
     /// uploaded).  Set TIME to the parent's own backup start: a file written within the same timestamp tick as that
-    /// scan read it can have the same size and mtime as recorded and different content.  A TIME at or before every
-    /// mtime (the Unix epoch) re-reads every file while keeping the parent (`sb cloud --hash`).
+    /// scan read it can have the same size and mtime as recorded and different content.  `Timestamp::MIN` re-reads every
+    /// file while keeping the parent (`sb cloud --hash`); a node without a recorded mtime is always re-read.
     #[cfg_attr(feature = "clap", clap(long, value_name = "TIME"))]
     #[serde_as(as = "Option<DisplayFromStr>")]
+    #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
     pub racy_since: Option<Timestamp>,
 
     /// Find the parent of a moved or renamed directory by its inode: a

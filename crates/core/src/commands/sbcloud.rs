@@ -1,22 +1,34 @@
 //! Tree edits for `sb cloud` (BUILD-PLAN.md step 2): new trees that reuse every existing blob, with no file data read.
 //!
 //! - [`edit_paths`]: remove, replace or add nodes at given paths (`rm` to Trash, `restore` from an older snapshot).
-//! - [`merge3`]: a three-way merge of trees against their common base (`push --keep-both`).
+//! - [`merge3`]: a three-way merge of trees against their common base (`push --keep-both`, `sync`).
+//! - [`diff_trees`]: the changes between two trees.
 //!
-//! Only the trees on the paths that change are loaded and written: O(depth) per edit, O(changed directories) for a
-//! merge, never O(volume).
+//! All three work on *leaves*: every node that isn't a directory, and every empty directory. A tree is its set of
+//! leaves (with the metadata of the directories above them), so a change of a file into a directory is the removal
+//! of one leaf and the addition of others, never a change hidden inside a directory node. Only directories whose
+//! subtree ids differ are read: O(changed directories), never O(volume).
+//!
+//! The merge, per leaf: a change on one side only wins (a deletion included); the same change on both sides is taken
+//! once; different changes on both keep theirs at the path and ours under a new, unused name. Then, where a file and
+//! a directory claim one name, theirs keeps the name and ours moves to a new one. Before anything is saved, every
+//! version either side changed must be in the result, or the merge refuses.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{OsStr, OsString},
+    ops::Bound,
     path::{Component, Path, PathBuf},
 };
 
 use crate::{
     ErrorKind, Repository, RusticError, RusticResult,
     backend::{decrypt::DecryptFullBackend, node::Node},
-    blob::tree::{Tree, TreeId, modify::TreeModifier},
-    index::ReadGlobalIndex,
+    blob::{
+        DataId,
+        tree::{Tree, TreeId, modify::TreeModifier},
+    },
+    index::{ReadGlobalIndex, ReadIndex},
     repository::IndexedTree,
 };
 
@@ -28,45 +40,94 @@ pub struct PathEdit {
     pub node: Option<Node>,
 }
 
+fn invalid(msg: &'static str, path: &Path) -> Box<RusticError> {
+    RusticError::new(ErrorKind::InvalidInput, msg).attach_context("path", path.display().to_string())
+}
+
+/// A relative path's names: no root, no `..`, no prefix (`.` is skipped).
 fn components(p: &Path) -> RusticResult<Vec<OsString>> {
     p.components()
         .filter_map(|c| match c {
             Component::Normal(s) => Some(Ok(s.to_os_string())),
-            Component::RootDir | Component::CurDir => None,
-            _ => Some(Err(RusticError::new(ErrorKind::InvalidInput, "path `{path}` has `..` or a prefix")
-                .attach_context("path", p.display().to_string()))),
+            Component::CurDir => None,
+            _ => Some(Err(invalid("path `{path}` isn't relative (a root, `..` or a prefix)", p))),
         })
         .collect()
 }
 
 fn renamed(node: &Node, name: &OsStr) -> Node {
+    if node.name() == name {
+        return node.clone();
+    }
     let mut n = Node::new_node(name, node.node_type.clone(), node.meta.clone());
     n.content.clone_from(&node.content);
     n.subtree = node.subtree;
     n
 }
 
-fn sorted(mut nodes: Vec<Node>) -> Tree {
+/// A tree of `nodes`, sorted by name; two nodes with one name is an internal error, never a saved tree.
+fn sorted(mut nodes: Vec<Node>, at: &Path) -> RusticResult<Tree> {
     nodes.sort_by(|a, b| a.name().cmp(&b.name()));
+    if let Some(w) = nodes.windows(2).find(|w| w[0].name() == w[1].name()) {
+        return Err(RusticError::new(ErrorKind::Internal, "two nodes named `{path}`")
+            .attach_context("path", at.join(w[0].name()).display().to_string()));
+    }
     let mut t = Tree::new();
     for n in nodes {
         t.add(n);
     }
-    t
+    Ok(t)
 }
 
-/// Apply `edits` to the tree `root`; returns the new root.
+fn load<BE: DecryptFullBackend, I: ReadGlobalIndex>(be: &BE, index: &I, id: Option<TreeId>) -> RusticResult<BTreeMap<OsString, Node>> {
+    Ok(match id {
+        Some(id) => Tree::from_backend(be, index, id)?.nodes.into_iter().map(|n| (n.name().to_os_string(), n)).collect(),
+        None => BTreeMap::new(),
+    })
+}
+
+/// The id of the empty tree (as every writer serializes it).
+fn empty_tree() -> RusticResult<TreeId> {
+    Tree::new()
+        .serialize()
+        .map(|(_, id)| id)
+        .map_err(|err| RusticError::with_source(ErrorKind::Internal, "Failed to serialize the empty tree.", err))
+}
+
+// ---- path edits
+
+/// Apply `edits` to the tree `root`; returns the new root.  Refuses, before writing anything: a path that isn't
+/// relative or is the root; two edits of one path, or of a path and one below it (they'd silently override each
+/// other); an inserted file whose data blobs, or directory whose tree, the index doesn't have.
 pub(crate) fn edit_paths<S: IndexedTree>(repo: &Repository<S>, root: TreeId, edits: &[PathEdit]) -> RusticResult<TreeId> {
-    let m = TreeModifier::new(repo.dbe(), repo.index(), repo.config(), false)?;
+    let (be, index) = (repo.dbe(), repo.index());
     let mut parsed = Vec::with_capacity(edits.len());
     for e in edits {
         let c = components(&e.path)?;
         if c.is_empty() {
-            return Err(RusticError::new(ErrorKind::InvalidInput, "an edit needs a path below the root"));
+            return Err(invalid("an edit needs a path below the root, not `{path}`", &e.path));
+        }
+        if let Some(n) = &e.node {
+            let usable = if n.is_dir() {
+                n.subtree.is_some_and(|s| index.has_tree(&s))
+            } else {
+                n.content.iter().flatten().all(|id| index.has_data(id))
+            };
+            if !usable {
+                return Err(invalid("the node for `{path}` names blobs the repository doesn't have", &e.path));
+            }
         }
         parsed.push((c, e.node.clone()));
     }
-    let new = edit_tree(repo.dbe(), repo.index(), &m, root, &parsed, Path::new(""))?;
+    let mut paths: Vec<&Vec<OsString>> = parsed.iter().map(|(c, _)| c).collect();
+    paths.sort();
+    for w in paths.windows(2) {
+        if w[1].starts_with(w[0]) {
+            return Err(invalid("two edits overlap at `{path}`", &w[0].iter().collect::<PathBuf>()));
+        }
+    }
+    let m = TreeModifier::new(be, index, repo.config(), false)?;
+    let new = edit_tree(be, index, &m, root, &parsed, Path::new(""))?;
     m.finalize()?;
     Ok(new)
 }
@@ -80,7 +141,8 @@ fn edit_tree<BE: DecryptFullBackend, I: ReadGlobalIndex>(
     at: &Path,
 ) -> RusticResult<TreeId> {
     let tree = Tree::from_backend(be, index, id)?;
-    // (edits grouped by this level's name: the leaf ones set or remove the node, the deeper ones recurse)
+    // (edits grouped by this level's name: the leaf ones set or remove the node, the deeper ones recurse; no two
+    //  overlap, so a name is in at most one of the two)
     let mut leaf: BTreeMap<OsString, Option<Node>> = BTreeMap::new();
     let mut deeper: BTreeMap<OsString, Vec<(Vec<OsString>, Option<Node>)>> = BTreeMap::new();
     for (c, n) in edits {
@@ -91,20 +153,17 @@ fn edit_tree<BE: DecryptFullBackend, I: ReadGlobalIndex>(
         }
     }
     let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for node in tree.nodes {
         let name = node.name().to_os_string();
         let _ = seen.insert(name.clone());
         if let Some(edit) = leaf.get(&name) {
-            if let Some(n) = edit {
-                out.push(renamed(n, &name));
-            }
+            out.extend(edit.as_ref().map(|n| renamed(n, &name)));
             continue;
         }
         if let Some(sub) = deeper.get(&name) {
             let (true, Some(subtree)) = (node.is_dir(), node.subtree) else {
-                return Err(RusticError::new(ErrorKind::InvalidInput, "`{path}` is not a directory")
-                    .attach_context("path", at.join(&name).display().to_string()));
+                return Err(invalid("`{path}` is not a directory", &at.join(&name)));
             };
             let mut n = node.clone();
             n.subtree = Some(edit_tree(be, index, m, subtree, sub, &at.join(&name))?);
@@ -115,22 +174,21 @@ fn edit_tree<BE: DecryptFullBackend, I: ReadGlobalIndex>(
     }
     for (name, edit) in leaf {
         if !seen.contains(&name) {
-            if let Some(n) = edit {
-                out.push(renamed(&n, &name));
-            }
+            out.extend(edit.map(|n| renamed(&n, &name)));
         }
     }
     if let Some(name) = deeper.keys().find(|n| !seen.contains(*n)) {
-        return Err(RusticError::new(ErrorKind::InvalidInput, "no directory `{path}` to edit below")
-            .attach_context("path", at.join(name).display().to_string()));
+        return Err(invalid("no directory `{path}` to edit below", &at.join(name)));
     }
-    m.save_tree(&sorted(out))
+    m.save_tree(&sorted(out, at)?)
 }
 
-/// Whether two nodes hold the same thing: type (with a symlink's target), file content or subtree.  Metadata such as
-/// times and owner doesn't count: a file touched but not changed is the same file.
+// ---- leaves
+
+/// Whether two leaves hold the same thing: type (with a symlink's target or a device's id), file content, subtree,
+/// and permission bits.  Times, owner and inode don't count: a file touched but not changed is the same file.
 fn same(a: &Node, b: &Node) -> bool {
-    a.node_type == b.node_type && a.content == b.content && a.subtree == b.subtree
+    a.node_type == b.node_type && a.content == b.content && a.subtree == b.subtree && a.meta.mode == b.meta.mode
 }
 
 fn same_opt(a: Option<&Node>, b: Option<&Node>) -> bool {
@@ -141,110 +199,97 @@ fn same_opt(a: Option<&Node>, b: Option<&Node>) -> bool {
     }
 }
 
+/// Whether two leaves hold the same data (the loss check: a copy may differ in name and metadata).
+fn same_data(a: &Node, b: &Node) -> bool {
+    a.node_type == b.node_type && a.content == b.content && a.subtree == b.subtree
+}
+
+/// The leaves that differ (by [`same`]) between trees `a` and `b`, below `at`: path -> (in a, in b).
+type Changes = BTreeMap<PathBuf, (Option<Node>, Option<Node>)>;
+
+struct Walk<'a, BE, I> {
+    be: &'a BE,
+    index: &'a I,
+    empty: TreeId,
+}
+
+impl<BE: DecryptFullBackend, I: ReadGlobalIndex> Walk<'_, BE, I> {
+    /// A node as a leaf: anything but a directory, or an empty directory.
+    fn leaf<'n>(&self, n: Option<&'n Node>) -> Option<&'n Node> {
+        n.filter(|n| !n.is_dir() || n.subtree.is_none_or(|s| s == self.empty))
+    }
+
+    /// A node's subtree, if it is a directory with something in it.
+    fn sub(&self, n: Option<&Node>) -> Option<TreeId> {
+        n.filter(|n| n.is_dir()).and_then(|n| n.subtree).filter(|s| *s != self.empty)
+    }
+
+    fn changes(&self, a: Option<TreeId>, b: Option<TreeId>, at: &Path, out: &mut Changes) -> RusticResult<()> {
+        if a == b {
+            return Ok(());
+        }
+        let (ta, tb) = (load(self.be, self.index, a)?, load(self.be, self.index, b)?);
+        let names: BTreeSet<&OsString> = ta.keys().chain(tb.keys()).collect();
+        for name in names {
+            let (na, nb) = (ta.get(name), tb.get(name));
+            let path = at.join(name);
+            let (la, lb) = (self.leaf(na), self.leaf(nb));
+            if !same_opt(la, lb) {
+                let _ = out.insert(path.clone(), (la.cloned(), lb.cloned()));
+            }
+            self.changes(self.sub(na), self.sub(nb), &path, out)?;
+        }
+        Ok(())
+    }
+}
+
+/// Exact renames in `changes`: a file removed (nothing left at its path) and one added (nothing there before) with
+/// identical, nonempty content, that content removed once and added once among these changes.  Files left unchanged
+/// aren't candidates (as in git's rename detection), so an unchanged copy doesn't stop a move from being followed.
+fn renames(changes: &Changes) -> Vec<(PathBuf, PathBuf)> {
+    let key = |n: &Node| -> Option<Vec<DataId>> { n.content.clone().filter(|c| n.is_file() && !c.is_empty()) };
+    let (mut removed, mut added): (HashMap<_, Vec<&PathBuf>>, HashMap<_, Vec<&PathBuf>>) = (HashMap::new(), HashMap::new());
+    for (p, (a, b)) in changes {
+        match (a, b) {
+            (Some(a), None) => removed.entry(key(a)).or_default().push(p),
+            (None, Some(b)) => added.entry(key(b)).or_default().push(p),
+            _ => {}
+        }
+    }
+    let mut out: Vec<(PathBuf, PathBuf)> = removed
+        .iter()
+        .filter_map(|(k, from)| {
+            let to = added.get(k)?;
+            (k.is_some() && from.len() == 1 && to.len() == 1).then(|| (from[0].clone(), to[0].clone()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+// ---- the merge
+
 /// What a three-way merge did with one path that both sides changed.
 #[derive(Debug, Clone)]
 pub enum MergeConflict {
-    /// Both changed it: theirs kept at the path, ours at `ours_at`.
+    /// Both changed it (or a file and a directory claim the name): theirs kept at the path, ours at `ours_at`.
     BothChanged { path: PathBuf, ours_at: PathBuf },
     /// One side deleted it and the other changed it: the changed version is kept.
     DeletedVsChanged { path: PathBuf, kept: &'static str },
-    /// A side renamed `from` to `to` (identical content): the other side's version followed it.
+    /// A side renamed `from` to `to` (identical content), and the other side's edit of `from` followed it to `to`.
     Renamed { from: PathBuf, to: PathBuf, by: &'static str },
 }
 
-/// Exact renames on one side: files removed from `base` and added on `side` with identical content (the same blob
-/// ids, nonempty, unique on both sides).  Only directories whose subtree ids differ are walked.
-fn renames<BE: DecryptFullBackend, I: ReadGlobalIndex>(
-    be: &BE,
-    index: &I,
-    base: Option<TreeId>,
-    side: TreeId,
-) -> RusticResult<Vec<(PathBuf, PathBuf)>> {
-    let (mut removed, mut added) = (Vec::new(), Vec::new());
-    changed_files(be, index, base, Some(side), Path::new(""), &mut removed, &mut added)?;
-    let key = |n: &Node| n.content.clone().unwrap_or_default();
-    let mut out = Vec::new();
-    for (rp, rn) in &removed {
-        let k = key(rn);
-        if k.is_empty() || removed.iter().filter(|(_, n)| key(n) == k).count() != 1 {
-            continue;
-        }
-        let hits: Vec<&PathBuf> = added.iter().filter(|(_, n)| key(n) == k).map(|(p, _)| p).collect();
-        if hits.len() == 1 && hits[0] != rp {
-            out.push((rp.clone(), hits[0].clone()));
-        }
-    }
-    Ok(out)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Ours,
+    Theirs,
 }
 
-fn changed_files<BE: DecryptFullBackend, I: ReadGlobalIndex>(
-    be: &BE,
-    index: &I,
-    a: Option<TreeId>,
-    b: Option<TreeId>,
-    at: &Path,
-    removed: &mut Vec<(PathBuf, Node)>,
-    added: &mut Vec<(PathBuf, Node)>,
-) -> RusticResult<()> {
-    if a == b {
-        return Ok(());
-    }
-    let load = |id: Option<TreeId>| -> RusticResult<BTreeMap<OsString, Node>> {
-        Ok(match id {
-            Some(id) => Tree::from_backend(be, index, id)?.nodes.into_iter().map(|n| (n.name().to_os_string(), n)).collect(),
-            None => BTreeMap::new(),
-        })
-    };
-    let (ta, tb) = (load(a)?, load(b)?);
-    let mut names: Vec<&OsString> = ta.keys().chain(tb.keys()).collect();
-    names.sort();
-    names.dedup();
-    for name in names {
-        let (na, nb) = (ta.get(name), tb.get(name));
-        let path = at.join(name);
-        let dir = |n: Option<&Node>| n.filter(|n| n.is_dir()).and_then(|n| n.subtree);
-        if na.is_some_and(Node::is_dir) || nb.is_some_and(Node::is_dir) {
-            if na.map(Node::is_dir) == nb.map(Node::is_dir) || na.is_none() || nb.is_none() {
-                changed_files(be, index, dir(na), dir(nb), &path, removed, added)?;
-                continue;
-            }
-        }
-        if same_opt(na, nb) {
-            continue;
-        }
-        if let Some(n) = na.filter(|n| n.is_file()) {
-            removed.push((path.clone(), n.clone()));
-        }
-        if let Some(n) = nb.filter(|n| n.is_file()) {
-            added.push((path, n.clone()));
-        }
-    }
-    Ok(())
-}
-
-/// The node at `path` below the tree `root` (loading only the trees on the way), if any.
-fn node_at<BE: DecryptFullBackend, I: ReadGlobalIndex>(be: &BE, index: &I, root: Option<TreeId>, path: &Path) -> RusticResult<Option<Node>> {
-    let Some(mut id) = root else { return Ok(None) };
-    let comps: Vec<_> = path.components().collect();
-    for (i, c) in comps.iter().enumerate() {
-        let tree = Tree::from_backend(be, index, id)?;
-        let Some(n) = tree.nodes.into_iter().find(|n| n.name() == c.as_os_str()) else { return Ok(None) };
-        if i + 1 == comps.len() {
-            return Ok(Some(n));
-        }
-        match (n.is_dir(), n.subtree) {
-            (true, Some(s)) => id = s,
-            _ => return Ok(None),
-        }
-    }
-    Ok(None)
-}
-
-/// Merge `ours` and `theirs` against their common `base` (None: no common base).  A path changed on one side only
-/// takes that side (a deletion included); one changed the same way on both is taken once; one changed differently
-/// on both keeps theirs at its name and ours at `<name><suffix>`; a directory changed on both is merged inside.
-/// Exact renames (identical content moved, on one side) are followed: the other side's version of the file, edited
-/// or not, ends up at the new path.
+/// Merge `ours` and `theirs` against their common `base` (None: no common base, so everything both have differently
+/// is a conflict).  See the module docs for the rules.  `suffix` names conflict copies: `<name><suffix>`, or
+/// `<name><suffix>-2` and so on when that is taken; it must be nonempty, without `/` or NUL.  `dry_run`: compute the
+/// merge and its conflicts, save nothing.
 pub(crate) fn merge3<S: IndexedTree>(
     repo: &Repository<S>,
     base: Option<TreeId>,
@@ -253,146 +298,278 @@ pub(crate) fn merge3<S: IndexedTree>(
     suffix: &str,
     dry_run: bool,
 ) -> RusticResult<(TreeId, Vec<MergeConflict>)> {
-    // (dry_run: compute the merge and its conflicts, save nothing)
-    let m = TreeModifier::new(repo.dbe(), repo.index(), repo.config(), dry_run)?;
+    if suffix.is_empty() || suffix.contains('/') || suffix.contains('\0') {
+        return Err(RusticError::new(ErrorKind::InvalidInput, "a conflict suffix `{suffix}` is nonempty, without `/` or NUL")
+            .attach_context("suffix", suffix.to_string()));
+    }
     let (be, index) = (repo.dbe(), repo.index());
-    let mut ro = if base.is_some() { renames(be, index, base, ours)? } else { Vec::new() };
-    let mut rt = if base.is_some() { renames(be, index, base, theirs)? } else { Vec::new() };
-    // (a source renamed by both sides is left to the plain rules)
-    let both: Vec<PathBuf> = ro.iter().filter(|(f, _)| rt.iter().any(|(g, _)| g == f)).map(|(f, _)| f.clone()).collect();
-    ro.retain(|(f, _)| !both.contains(f));
-    rt.retain(|(f, _)| !both.contains(f));
-    let ctx = Ctx { base, ours, theirs, ro, rt, suffix: suffix.to_string() };
+    let w = Walk { be, index, empty: empty_tree()? };
+    let (mut d_o, mut d_t) = (Changes::new(), Changes::new());
+    w.changes(base, Some(ours), Path::new(""), &mut d_o)?;
+    w.changes(base, Some(theirs), Path::new(""), &mut d_t)?;
+
+    // (every changed leaf as [base, ours, theirs]; a side that didn't change it has the base's)
+    let mut tri: BTreeMap<PathBuf, [Option<Node>; 3]> = BTreeMap::new();
+    for p in d_o.keys().chain(d_t.keys()) {
+        let b = d_o.get(p).or_else(|| d_t.get(p)).and_then(|(b, _)| b.clone());
+        let o = d_o.get(p).map_or_else(|| b.clone(), |(_, o)| o.clone());
+        let t = d_t.get(p).map_or_else(|| b.clone(), |(_, t)| t.clone());
+        let _ = tri.insert(p.clone(), [b, o, t]);
+    }
+
+    // (renames followed: one side moved `from` to `to`, the other edited `from` (not deleted it) and has nothing of
+    //  its own at `to`; then the edit is applied at `to`, and `from` is gone)
+    let mut followed: Vec<(PathBuf, PathBuf, Side)> = Vec::new();
+    if base.is_some() {
+        for (side, mine, other) in [(Side::Ours, &d_o, &d_t), (Side::Theirs, &d_t, &d_o)] {
+            for (from, to) in renames(mine) {
+                let Some((Some(b), Some(edit))) = other.get(&from) else { continue };
+                if same(b, edit) || other.contains_key(&to) || followed.iter().any(|(f, t, _)| *f == from || *t == to || *t == from || *f == to) {
+                    continue;
+                }
+                let moved = tri[&to][if side == Side::Ours { 1 } else { 2 }].clone();
+                let name = to.file_name().unwrap_or_default();
+                let edit = Some(renamed(edit, name));
+                let _ = tri.insert(to.clone(), if side == Side::Ours { [moved.clone(), moved, edit] } else { [moved.clone(), edit, moved] });
+                let _ = tri.insert(from.clone(), [Some(b.clone()), None, None]);
+                followed.push((from, to, side));
+            }
+        }
+    }
+
+    // (each leaf decided; `result` holds what is at each changed path afterwards, None: nothing)
     let mut conflicts = Vec::new();
-    for (f, t) in &ctx.ro {
-        conflicts.push(MergeConflict::Renamed { from: f.clone(), to: t.clone(), by: "ours" });
+    let mut result: BTreeMap<PathBuf, (Option<Node>, Side)> = BTreeMap::new();
+    let mut copies: Vec<(PathBuf, Node)> = Vec::new();
+    for (p, [b, o, t]) in &tri {
+        let (b, o, t) = (b.as_ref(), o.as_ref(), t.as_ref());
+        let r = if same_opt(o, t) {
+            // (the same on both: theirs, unless only ours touched its metadata)
+            if t == b { (o.cloned(), Side::Ours) } else { (t.cloned(), Side::Theirs) }
+        } else if same_opt(b, o) {
+            (t.cloned(), Side::Theirs)
+        } else if same_opt(b, t) {
+            (o.cloned(), Side::Ours)
+        } else {
+            match (o, t) {
+                (Some(o), Some(t)) => {
+                    copies.push((p.clone(), o.clone()));
+                    (Some(t.clone()), Side::Theirs)
+                }
+                (Some(o), None) => {
+                    conflicts.push(MergeConflict::DeletedVsChanged { path: p.clone(), kept: "ours" });
+                    (Some(o.clone()), Side::Ours)
+                }
+                (None, Some(t)) => {
+                    conflicts.push(MergeConflict::DeletedVsChanged { path: p.clone(), kept: "theirs" });
+                    (Some(t.clone()), Side::Theirs)
+                }
+                (None, None) => (None, Side::Theirs),
+            }
+        };
+        let _ = result.insert(p.clone(), r);
     }
-    for (f, t) in &ctx.rt {
-        conflicts.push(MergeConflict::Renamed { from: f.clone(), to: t.clone(), by: "theirs" });
+    let mut names = Names { w: &w, trees: [base, Some(ours), Some(theirs)] };
+    for (p, o) in copies {
+        let alt = names.free(&result, &p, suffix)?;
+        conflicts.push(MergeConflict::BothChanged { path: p, ours_at: alt.clone() });
+        let _ = result.insert(alt.clone(), (Some(renamed(&o, alt.file_name().unwrap_or_default())), Side::Ours));
     }
-    let id = merge_tree(be, index, &m, &ctx, base, Some(ours), Some(theirs), Path::new(""), &mut conflicts)?;
+
+    // (a file and a directory at one name: theirs keeps it, ours moves; an empty directory with leaves below simply
+    //  becomes their directory)
+    let mut dir_meta: BTreeMap<PathBuf, Node> = BTreeMap::new();
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    loop {
+        let clash = result.iter().find_map(|(p, (n, side))| {
+            let n = n.as_ref()?;
+            let below = result
+                .range::<PathBuf, _>((Bound::Excluded(p), Bound::Unbounded))
+                .take_while(|(q, _)| q.starts_with(p))
+                .any(|(_, (m, _))| m.is_some());
+            below.then(|| (p.clone(), n.clone(), *side))
+        });
+        let Some((p, n, side)) = clash else { break };
+        if n.is_dir() {
+            let _ = result.remove(&p);
+            let _ = dir_meta.insert(p, n);
+            continue;
+        }
+        let alt = names.free(&result, &p, suffix)?;
+        if side == Side::Ours {
+            let _ = result.insert(p.clone(), (None, Side::Ours));
+            let _ = result.insert(alt.clone(), (Some(renamed(&n, alt.file_name().unwrap_or_default())), Side::Ours));
+        } else {
+            let under: Vec<PathBuf> = result
+                .range::<PathBuf, _>((Bound::Excluded(&p), Bound::Unbounded))
+                .take_while(|(q, _)| q.starts_with(&p))
+                .filter(|(_, (m, _))| m.is_some())
+                .map(|(q, _)| q.clone())
+                .collect();
+            for q in under {
+                let (m, s) = result.insert(q.clone(), (None, Side::Ours)).expect("listed");
+                let _ = result.insert(alt.join(q.strip_prefix(&p).expect("below")), (m, s));
+            }
+        }
+        conflicts.push(MergeConflict::BothChanged { path: p.clone(), ours_at: alt.clone() });
+        moved.push((p, alt));
+    }
+    for (from, to, side) in &followed {
+        let mut to = to.clone();
+        for (p, alt) in &moved {
+            if let Ok(rest) = to.strip_prefix(p) {
+                if !rest.as_os_str().is_empty() {
+                    to = alt.join(rest);
+                }
+            }
+        }
+        let by = if *side == Side::Ours { "ours" } else { "theirs" };
+        conflicts.insert(0, MergeConflict::Renamed { from: from.clone(), to, by });
+    }
+
+    // (the loss check: every version a side changed is in the result, by its data)
+    let kept: Vec<&Node> = result.values().filter_map(|(n, _)| n.as_ref()).collect();
+    let mut by_content: HashMap<&Option<Vec<DataId>>, Vec<&Node>> = HashMap::new();
+    for n in &kept {
+        by_content.entry(&n.content).or_default().push(n);
+    }
+    for (p, [b, o, t]) in &tri {
+        for (v, side) in [(o, "ours"), (t, "theirs")] {
+            let Some(v) = v.as_ref().filter(|v| !v.is_dir() && !same_opt(b.as_ref(), Some(v))) else { continue };
+            if !by_content.get(&v.content).is_some_and(|ns| ns.iter().any(|n| same_data(n, v))) {
+                return Err(RusticError::new(ErrorKind::Internal, "the merge would drop {side}'s version of `{path}`; nothing was saved")
+                    .attach_context("side", side)
+                    .attach_context("path", p.display().to_string())
+                    .ask_report());
+            }
+        }
+    }
+
+    let m = TreeModifier::new(be, index, repo.config(), dry_run)?;
+    let b = Build { w: &w, m: &m, result: &result, dir_meta: &dir_meta };
+    let (id, _) = b.tree(Path::new(""), [base, Some(ours), Some(theirs)])?;
     m.finalize()?;
     Ok((id, conflicts))
 }
 
-struct Ctx {
-    base: Option<TreeId>,
-    ours: TreeId,
-    theirs: TreeId,
-    /// Exact renames (from, to) by ours and by theirs.
-    ro: Vec<(PathBuf, PathBuf)>,
-    rt: Vec<(PathBuf, PathBuf)>,
-    suffix: String,
+/// Free names for conflict copies.
+struct Names<'a, BE, I> {
+    w: &'a Walk<'a, BE, I>,
+    trees: [Option<TreeId>; 3],
 }
 
-impl Ctx {
-    fn touches(&self, at: &Path) -> bool {
-        self.ro.iter().chain(self.rt.iter()).any(|(f, t)| f.starts_with(at) || t.starts_with(at))
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn merge_tree<BE: DecryptFullBackend, I: ReadGlobalIndex>(
-    be: &BE,
-    index: &I,
-    m: &TreeModifier<'_, BE, I>,
-    ctx: &Ctx,
-    base: Option<TreeId>,
-    ours: Option<TreeId>,
-    theirs: Option<TreeId>,
-    at: &Path,
-    conflicts: &mut Vec<MergeConflict>,
-) -> RusticResult<TreeId> {
-    // (shortcuts only where no rename starts or ends: a rename needs the other side's file from elsewhere)
-    if let (false, Some(o), Some(t)) = (ctx.touches(at), ours, theirs) {
-        if o == t || base == Some(o) {
-            return Ok(t);
-        }
-        if base == Some(t) {
-            return Ok(o);
-        }
-    }
-    let load = |id: Option<TreeId>| -> RusticResult<BTreeMap<OsString, Node>> {
-        Ok(match id {
-            Some(id) => Tree::from_backend(be, index, id)?.nodes.into_iter().map(|n| (n.name().to_os_string(), n)).collect(),
-            None => BTreeMap::new(),
-        })
-    };
-    let (b, o, t) = (load(base)?, load(ours)?, load(theirs)?);
-    let mut names: Vec<&OsString> = b.keys().chain(o.keys()).chain(t.keys()).collect();
-    names.sort();
-    names.dedup();
-    let mut out = Vec::new();
-    for name in names {
-        let path = at.join(name);
-        // (a rename's source: its content moved; the destination below carries the merged version)
-        if ctx.ro.iter().chain(ctx.rt.iter()).any(|(f, _)| *f == path) {
-            continue;
-        }
-        let (mut bn, mut on, mut tn) = (b.get(name).cloned(), o.get(name).cloned(), t.get(name).cloned());
-        if let Some((from, _)) = ctx.ro.iter().find(|(_, to)| *to == path) {
-            bn = node_at(be, index, ctx.base, from)?;
-            tn = node_at(be, index, Some(ctx.theirs), from)?;
-        } else if let Some((from, _)) = ctx.rt.iter().find(|(_, to)| *to == path) {
-            bn = node_at(be, index, ctx.base, from)?;
-            on = node_at(be, index, Some(ctx.ours), from)?;
-        }
-        let (bn, on, tn) = (bn.map(|n| renamed(&n, name)), on.map(|n| renamed(&n, name)), tn.map(|n| renamed(&n, name)));
-        let (bn, on, tn) = (bn.as_ref(), on.as_ref(), tn.as_ref());
-        let dir = |n: Option<&Node>| n.filter(|n| n.is_dir()).and_then(|n| n.subtree);
-        // (a directory a rename starts or ends in: merge inside, whatever the shortcuts would say)
-        if ctx.touches(&path) && [bn, on, tn].iter().any(|n| n.is_some_and(Node::is_dir))
-            && ![on, tn].iter().any(|n| n.is_some_and(|n| !n.is_dir()))
-        {
-            let template = tn.or(on).or(bn).cloned().unwrap();
-            let sub = merge_tree(be, index, m, ctx, dir(bn), dir(on), dir(tn), &path, conflicts)?;
-            let mut n = template;
-            n.subtree = Some(sub);
-            if on.is_some() || tn.is_some() {
-                out.push(n);
+impl<BE: DecryptFullBackend, I: ReadGlobalIndex> Names<'_, BE, I> {
+    /// `<name><suffix>`, then `<name><suffix>-2`, ...: the first that no tree has in that directory and nothing in
+    /// the merge uses.
+    fn free(&mut self, result: &BTreeMap<PathBuf, (Option<Node>, Side)>, p: &Path, suffix: &str) -> RusticResult<PathBuf> {
+        let parent = p.parent().unwrap_or(Path::new(""));
+        let mut taken = BTreeSet::new();
+        for t in self.trees {
+            if let Some(dir) = self.dir_at(t, parent)? {
+                taken.extend(load(self.w.be, self.w.index, Some(dir))?.into_keys());
             }
-            continue;
         }
-        if same_opt(on, tn) {
-            out.extend(tn.or(on).cloned());
-        } else if same_opt(bn, on) {
-            out.extend(tn.cloned()); // (only theirs changed it, maybe deleting it)
-        } else if same_opt(bn, tn) {
-            out.extend(on.cloned()); // (only ours changed it, maybe deleting it)
-        } else {
-            match (on, tn) {
-                (Some(o), Some(t)) if o.is_dir() && t.is_dir() => {
-                    let bsub = bn.filter(|n| n.is_dir()).and_then(|n| n.subtree);
-                    let mut n = t.clone();
-                    let (Some(osub), Some(tsub)) = (o.subtree, t.subtree) else {
-                        return Err(RusticError::new(ErrorKind::Internal, "directory `{path}` has no subtree")
-                            .attach_context("path", path.display().to_string()));
-                    };
-                    n.subtree = Some(merge_tree(be, index, m, ctx, bsub, Some(osub), Some(tsub), &path, conflicts)?);
+        for q in result.keys() {
+            if let Ok(rest) = q.strip_prefix(parent) {
+                if let Some(Component::Normal(n)) = rest.components().next() {
+                    let _ = taken.insert(n.to_os_string());
+                }
+            }
+        }
+        let name = p.file_name().unwrap_or_default();
+        for i in 1.. {
+            let mut alt = name.to_os_string();
+            alt.push(suffix);
+            if i > 1 {
+                alt.push(format!("-{i}"));
+            }
+            if !taken.contains(&alt) {
+                return Ok(parent.join(alt));
+            }
+        }
+        unreachable!()
+    }
+
+    /// The directory at `path` below `root`, if there is one.
+    fn dir_at(&self, root: Option<TreeId>, path: &Path) -> RusticResult<Option<TreeId>> {
+        let mut id = root;
+        for c in path.components() {
+            let Some(cur) = id else { return Ok(None) };
+            id = load(self.w.be, self.w.index, Some(cur))?.remove(c.as_os_str()).filter(|n| n.is_dir()).and_then(|n| n.subtree);
+        }
+        Ok(id)
+    }
+}
+
+struct Build<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> {
+    w: &'a Walk<'a, BE, I>,
+    m: &'a TreeModifier<'a, BE, I>,
+    result: &'a BTreeMap<PathBuf, (Option<Node>, Side)>,
+    dir_meta: &'a BTreeMap<PathBuf, Node>,
+}
+
+impl<BE: DecryptFullBackend, I: ReadGlobalIndex> Build<'_, BE, I> {
+    fn decided_below(&self, at: &Path) -> bool {
+        self.result
+            .range::<PathBuf, _>((Bound::Excluded(at.to_path_buf()), Bound::Unbounded))
+            .next()
+            .is_some_and(|(q, _)| q.starts_with(at) && q != at)
+    }
+
+    /// Of three versions of an untouched node: theirs, unless only ours changed it (metadata, since no leaf below
+    /// it changed).
+    fn pick<'n>(b: Option<&'n Node>, o: Option<&'n Node>, t: Option<&'n Node>) -> Option<&'n Node> {
+        if o == b { t } else if t == b { o } else { t }
+    }
+
+    /// The merged directory at `at` from its three versions; returns its id and whether it has anything in it.
+    fn tree(&self, at: &Path, [b, o, t]: [Option<TreeId>; 3]) -> RusticResult<(TreeId, bool)> {
+        let decided = |p: &Path| self.result.get(p);
+        let (tb, to, tt) = (load(self.w.be, self.w.index, b)?, load(self.w.be, self.w.index, o)?, load(self.w.be, self.w.index, t)?);
+        let mut names: BTreeSet<OsString> = tb.keys().chain(to.keys()).chain(tt.keys()).cloned().collect();
+        for q in self.result.keys() {
+            if let Ok(rest) = q.strip_prefix(at) {
+                if let Some(Component::Normal(n)) = rest.components().next() {
+                    let _ = names.insert(n.to_os_string());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for name in names {
+            let q = at.join(&name);
+            let (nb, no, nt) = (tb.get(&name), to.get(&name), tt.get(&name));
+            if let Some((Some(n), _)) = decided(&q) {
+                out.push(renamed(n, &name));
+                continue;
+            }
+            if self.decided_below(&q) {
+                let dir = |n: Option<&Node>| n.filter(|n| n.is_dir()).and_then(|n| n.subtree);
+                let (sub, any) = self.tree(&q, [dir(nb), dir(no), dir(nt)])?;
+                if any {
+                    let (db, d_o, dt) = (nb.filter(|n| n.is_dir()), no.filter(|n| n.is_dir()), nt.filter(|n| n.is_dir()));
+                    let template = Self::pick(db, d_o, dt)
+                        .or(dt)
+                        .or(d_o)
+                        .or(db)
+                        .or_else(|| self.dir_meta.get(&q))
+                        .map_or_else(|| Node::new_node(&name, crate::backend::node::NodeType::Dir, crate::backend::node::Metadata::default()), |n| renamed(n, &name));
+                    let mut n = template;
+                    n.subtree = Some(sub);
                     out.push(n);
                 }
-                (Some(o), Some(t)) => {
-                    let mut alt = name.clone();
-                    alt.push(&ctx.suffix);
-                    out.push(t.clone());
-                    out.push(renamed(o, &alt));
-                    conflicts.push(MergeConflict::BothChanged { path: path.clone(), ours_at: at.join(&alt) });
-                }
-                (Some(o), None) => {
-                    out.push(o.clone());
-                    conflicts.push(MergeConflict::DeletedVsChanged { path, kept: "ours" });
-                }
-                (None, Some(t)) => {
-                    out.push(t.clone());
-                    conflicts.push(MergeConflict::DeletedVsChanged { path, kept: "theirs" });
-                }
-                (None, None) => {}
+                continue;
             }
+            if decided(&q).is_some() {
+                continue; // (decided: nothing here)
+            }
+            out.extend(Self::pick(nb, no, nt).cloned());
         }
+        let any = !out.is_empty();
+        Ok((self.m.save_tree(&sorted(out, at)?)?, any))
     }
-    m.save_tree(&sorted(out))
 }
 
+// ---- diffs
 
 /// One path's change between two trees.
 #[derive(Debug, Clone)]
@@ -403,28 +580,29 @@ pub enum TreeChange {
     Renamed { from: PathBuf, to: PathBuf },
 }
 
-/// The file-level changes from tree `a` to tree `b`, walking only directories whose subtree ids differ; exact
-/// renames (identical nonempty content, unique) are reported as such.
+/// The changes from tree `a` to tree `b`, leaf by leaf (files, symlinks and the like, and empty directories), walking
+/// only directories whose subtree ids differ; exact renames ([`renames`]) are reported as such.
 pub(crate) fn diff_trees<S: IndexedTree>(repo: &Repository<S>, a: Option<TreeId>, b: TreeId) -> RusticResult<Vec<TreeChange>> {
-    let (be, index) = (repo.dbe(), repo.index());
-    let (mut removed, mut added) = (Vec::new(), Vec::new());
-    changed_files(be, index, a, Some(b), Path::new(""), &mut removed, &mut added)?;
-    let ren = renames(be, index, a, b)?;
-    let mut out = Vec::new();
-    for (f, t) in &ren {
-        out.push(TreeChange::Renamed { from: f.clone(), to: t.clone() });
+    let w = Walk { be: repo.dbe(), index: repo.index(), empty: empty_tree()? };
+    let mut d = Changes::new();
+    w.changes(a, Some(b), Path::new(""), &mut d)?;
+    let ren = renames(&d);
+    let moved: BTreeSet<&PathBuf> = ren.iter().flat_map(|(f, t)| [f, t]).collect();
+    let mut out: Vec<TreeChange> = ren.iter().map(|(f, t)| TreeChange::Renamed { from: f.clone(), to: t.clone() }).collect();
+    for (p, (x, y)) in &d {
+        if moved.contains(p) {
+            continue;
+        }
+        out.push(match (x, y) {
+            (Some(_), Some(_)) => TreeChange::Modified(p.clone()),
+            (Some(_), None) => TreeChange::Removed(p.clone()),
+            _ => TreeChange::Added(p.clone()),
+        });
     }
-    for (p, _) in &removed {
-        if ren.iter().any(|(f, _)| f == p) { continue; }
-        if added.iter().any(|(q, _)| q == p) { out.push(TreeChange::Modified(p.clone())); } else { out.push(TreeChange::Removed(p.clone())); }
-    }
-    for (p, _) in &added {
-        if ren.iter().any(|(_, t)| t == p) || removed.iter().any(|(q, _)| q == p) { continue; }
-        out.push(TreeChange::Added(p.clone()));
-    }
-    out.sort_by(|x, y| {
-        let k = |c: &TreeChange| match c { TreeChange::Added(p) | TreeChange::Removed(p) | TreeChange::Modified(p) => p.clone(), TreeChange::Renamed { to, .. } => to.clone() };
-        k(x).cmp(&k(y))
-    });
+    let key = |c: &TreeChange| match c {
+        TreeChange::Added(p) | TreeChange::Removed(p) | TreeChange::Modified(p) => p.clone(),
+        TreeChange::Renamed { to, .. } => to.clone(),
+    };
+    out.sort_by_key(key);
     Ok(out)
 }

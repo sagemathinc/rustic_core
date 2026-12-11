@@ -639,6 +639,7 @@ mod tests {
             ignore_ctime: false,
             ignore_inode,
             restored_before: None,
+            racy_since: None,
             detect_moves: None,
             dir_inodes: None,
             last_vouch: Vouch::Nothing,

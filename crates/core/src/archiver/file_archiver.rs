@@ -419,7 +419,7 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
         Ok(match item {
             TreeType::NewTree(item) => TreeType::NewTree(item),
             TreeType::EndTree => TreeType::EndTree,
-            TreeType::Other((path, node, (open, parent))) => {
+            TreeType::Other((path, node, (open, mut parent))) => {
                 let (node, filesize) = if matches!(parent, ParentResult::Matched(())) {
                     if let (Some(extents), SeedTurn::Seed(seed)) = (&self.extents, turn) {
                         extents.seed(open, node.content.as_deref(), seed.ticket());
@@ -439,6 +439,15 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
                             // content was archived in this run.
                             let mut node = node;
                             node.content = Some(content);
+                            // (not read again: a racy parent is decided by the
+                            //  content reused, and isn't counted as re-hashed)
+                            if let ParentResult::Racy(recorded) = &parent {
+                                parent = if *recorded == node.content {
+                                    ParentResult::Matched(())
+                                } else {
+                                    ParentResult::NotMatched
+                                };
+                            }
                             let size = node.meta.size;
                             p.inc(size);
                             (node, size)

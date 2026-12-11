@@ -181,6 +181,7 @@ pub struct SnapshotSummary {
 
     /// Files re-read and hashed because their parent match couldn't be trusted (`ParentOptions::racy_since`),
     /// changed or not (`sb cloud`; absent from other tools' snapshots)
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub files_rehashed: u64,
 
     /// Unchanged files compared to the last (i.e. parent) snapshot

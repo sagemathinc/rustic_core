@@ -1,0 +1,569 @@
+//! `sb cloud`'s tree edits: the three-way merge (`merge3_trees`), path edits (`edit_tree_paths`) and tree diffs
+//! (`diff_trees`), on real backups of small directories.
+//!
+//! A spec lists a directory's entries: `path=content` is a file, `path=content!x` an executable one, `path=content@N`
+//! one whose mtime is N seconds later than the others, and `path/` an empty directory. Each tree is a backup of such a
+//! directory, as `v/`; results are read back file by file, so a node that can't be reached or a duplicate name fails.
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+use anyhow::{Result, bail};
+use pretty_assertions::assert_eq;
+use rstest::rstest;
+use tempfile::tempdir;
+
+use rustic_core::{
+    BackupOptions, IndexedFullStatus, IndexedIdsStatus, LsOptions, MergeConflict, ParentOptions, PathEdit, PathList,
+    Repository, TreeChange,
+    repofile::{Metadata, Node, NodeType, SnapshotFile},
+};
+
+use super::{RepoOpen, set_up_repo};
+
+type Ids = Repository<IndexedIdsStatus>;
+type Full = Repository<IndexedFullStatus>;
+type TreeId = rustic_core::TreeId;
+
+const T0: u64 = 1_700_000_000;
+
+fn write(dir: &Path, spec: &[&str]) -> Result<()> {
+    for e in spec {
+        if let Some(d) = e.strip_suffix('/') {
+            fs::create_dir_all(dir.join(d))?;
+            continue;
+        }
+        let (p, c) = e.split_once('=').expect("path=content");
+        let (c, x) = c.strip_suffix("!x").map_or((c, false), |c| (c, true));
+        let (c, dt) = c.rsplit_once('@').map_or((c, 0), |(c, n)| (c, n.parse().expect("@seconds")));
+        let f = dir.join(p);
+        fs::create_dir_all(f.parent().expect("a parent"))?;
+        fs::write(&f, c)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&f, fs::Permissions::from_mode(if x { 0o755 } else { 0o644 }))?;
+        }
+        let _ = x;
+        fs::File::options()
+            .write(true)
+            .open(&f)?
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(T0 + dt))?;
+    }
+    Ok(())
+}
+
+/// A backup of `spec` (as `v/`); returns its root tree.
+fn tree(repo: &Ids, spec: &[&str]) -> Result<TreeId> {
+    let dir = tempdir()?;
+    write(dir.path(), spec)?;
+    let opts = BackupOptions::default()
+        .as_path(PathBuf::from("v"))
+        .parent_opts(ParentOptions::default().force(true));
+    let snap = repo.backup(&opts, &PathList::from_iter([dir.path().to_path_buf()]), SnapshotFile::default())?;
+    Ok(snap.tree)
+}
+
+fn root(tree: TreeId) -> Node {
+    let mut n = Node::new_node(OsStr::new(""), NodeType::Dir, Metadata::default());
+    n.subtree = Some(tree);
+    n
+}
+
+/// Every file (with its content) and empty directory below `v/`; fails on a duplicate name or a name with a `/`.
+fn read(repo: &Full, tree: TreeId) -> Result<BTreeMap<String, String>> {
+    let items: Vec<(PathBuf, Node)> = repo.ls(&root(tree), &LsOptions::default())?.collect::<Result<_, _>>()?;
+    let mut out = BTreeMap::new();
+    for (p, n) in &items {
+        if n.name().to_string_lossy().contains('/') {
+            bail!("a node named {:?} (with a /)", n.name());
+        }
+        let Ok(rel) = p.strip_prefix("v") else { bail!("a path outside v/: {}", p.display()) };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let key = rel.to_string_lossy().to_string();
+        let (key, val) = if n.is_dir() {
+            if items.iter().any(|(q, _)| q != p && q.starts_with(p)) {
+                continue;
+            }
+            (format!("{key}/"), String::new())
+        } else {
+            let mut buf = Vec::new();
+            repo.dump(n, &mut buf)?;
+            let mut v = String::from_utf8(buf)?;
+            if n.meta.mode.is_some_and(|m| m & 0o111 != 0) {
+                v.push_str("!x");
+            }
+            (key, v)
+        };
+        if out.insert(key.clone(), val).is_some() {
+            bail!("{key} twice");
+        }
+    }
+    Ok(out)
+}
+
+fn want(spec: &[&str]) -> BTreeMap<String, String> {
+    spec.iter()
+        .map(|e| match e.strip_suffix('/') {
+            Some(_) => ((*e).to_string(), String::new()),
+            None => {
+                let (p, c) = e.split_once('=').expect("path=content");
+                (p.to_string(), c.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Three backups, then the merge (also as a dry run, which must agree and save nothing).
+fn merge3(repo: RepoOpen, b: &[&str], o: &[&str], t: &[&str]) -> Result<(BTreeMap<String, String>, Vec<MergeConflict>)> {
+    let ids = repo.to_indexed_ids()?;
+    let (b, o, t) = (tree(&ids, b)?, tree(&ids, o)?, tree(&ids, t)?);
+    let repo = ids.to_indexed()?;
+    let (dry, dry_c) = repo.merge3_trees(Some(b), o, t, ".copy", true)?;
+    let (id, c) = repo.merge3_trees(Some(b), o, t, ".copy", false)?;
+    assert_eq!(dry, id, "the dry run computes the same tree");
+    assert_eq!(format!("{dry_c:?}"), format!("{c:?}"), "the dry run reports the same conflicts");
+    let repo = repo.to_indexed()?;
+    Ok((read(&repo, id)?, c))
+}
+
+fn both(c: &[MergeConflict]) -> Vec<(String, String)> {
+    c.iter()
+        .filter_map(|c| match c {
+            MergeConflict::BothChanged { path, ours_at } => Some((s(path), s(ours_at))),
+            _ => None,
+        })
+        .collect()
+}
+
+fn renamed(c: &[MergeConflict]) -> Vec<(String, String)> {
+    c.iter()
+        .filter_map(|c| match c {
+            MergeConflict::Renamed { from, to, .. } => Some((s(from), s(to))),
+            _ => None,
+        })
+        .collect()
+}
+
+fn s(p: &Path) -> String {
+    p.strip_prefix("v").unwrap_or(p).to_string_lossy().to_string()
+}
+
+// ---- the plain rules
+
+#[rstest]
+fn merge_changes_to_different_files(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, c) = merge3(set_up_repo?, &["a=A", "b=B"], &["a=A2", "b=B"], &["a=A", "b=B2", "c=C"])?;
+    assert_eq!(r, want(&["a=A2", "b=B2", "c=C"]));
+    assert!(c.is_empty(), "{c:?}");
+    Ok(())
+}
+
+#[rstest]
+fn merge_both_changed_keeps_both(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, c) = merge3(set_up_repo?, &["a=A"], &["a=O"], &["a=T"])?;
+    assert_eq!(r, want(&["a=T", "a.copy=O"]));
+    assert_eq!(both(&c), [("a".into(), "a.copy".into())]);
+    Ok(())
+}
+
+#[rstest]
+fn merge_deleted_vs_changed_keeps_the_change(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, c) = merge3(set_up_repo?, &["a=A", "z=Z"], &["z=Z"], &["a=T", "z=Z"])?;
+    assert_eq!(r, want(&["a=T", "z=Z"]));
+    assert!(matches!(c.as_slice(), [MergeConflict::DeletedVsChanged { kept: "theirs", .. }]), "{c:?}");
+    let (r, _) = merge3(set_up_repo_again()?, &["a=A", "z=Z"], &["a=O", "z=Z"], &["z=Z"])?;
+    assert_eq!(r, want(&["a=O", "z=Z"]));
+    Ok(())
+}
+
+fn set_up_repo_again() -> Result<RepoOpen> {
+    super::set_up_repo()
+}
+
+// ---- renames (Codex round 1, items 2, 3, 6, 7)
+
+#[rstest]
+fn merge_follows_a_rename_with_the_other_sides_edit(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, c) = merge3(set_up_repo?, &["a=A", "k=K"], &["b=A", "k=K"], &["a=T", "k=K"])?;
+    assert_eq!(r, want(&["b=T", "k=K"]));
+    assert_eq!(renamed(&c), [("a".into(), "b".into())]);
+    Ok(())
+}
+
+#[rstest]
+fn merge_follows_a_rename_across_directories(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, c) = merge3(set_up_repo?, &["d/a=A", "k=K"], &["e/b=A", "k=K"], &["d/a=T", "k=K"])?;
+    assert_eq!(r, want(&["e/b=T", "k=K"]));
+    assert_eq!(renamed(&c), [("d/a".into(), "e/b".into())]);
+    Ok(())
+}
+
+#[rstest]
+fn merge_rename_onto_a_path_the_other_side_created_keeps_everything(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 2: base a=A, ours b=A, theirs a=T and b=B)
+    let (r, _) = merge3(set_up_repo?, &["a=A"], &["b=A"], &["a=T", "b=B"])?;
+    assert_eq!(r, want(&["a=T", "b=B", "b.copy=A"]));
+    Ok(())
+}
+
+#[rstest]
+fn merge_two_renames_onto_one_path_keep_both(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, c) = merge3(set_up_repo?, &["a=A", "b=B"], &["c=A", "b=B"], &["a=A", "c=B"])?;
+    assert_eq!(r, want(&["c=B", "c.copy=A"]));
+    assert_eq!(both(&c), [("c".into(), "c.copy".into())]);
+    Ok(())
+}
+
+#[rstest]
+fn merge_a_swap_is_not_a_rename(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 3)
+    let (r, c) = merge3(set_up_repo?, &["a=A", "b=B"], &["a=B", "b=A"], &["a=A", "b=B"])?;
+    assert_eq!(r, want(&["a=B", "b=A"]));
+    assert!(c.is_empty(), "{c:?}");
+    Ok(())
+}
+
+#[rstest]
+fn merge_a_copy_with_a_replacement_is_not_a_rename(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 3: base a=A, ours a=B and b=A)
+    let (r, c) = merge3(set_up_repo?, &["a=A"], &["a=B", "b=A"], &["a=A"])?;
+    assert_eq!(r, want(&["a=B", "b=A"]));
+    assert!(c.is_empty(), "{c:?}");
+    Ok(())
+}
+
+#[rstest]
+fn merge_rename_out_of_a_removed_directory_leaves_no_empty_directory(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 6)
+    let (r, _) = merge3(set_up_repo?, &["d/a=A", "k=K"], &["b=A", "k=K"], &["d/a=A", "k=K"])?;
+    assert_eq!(r, want(&["b=A", "k=K"]));
+    Ok(())
+}
+
+#[rstest]
+fn merge_rename_of_a_file_the_other_side_deleted_keeps_the_renamed_file(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 6)
+    let (r, _) = merge3(set_up_repo?, &["a=A", "z=Z"], &["b=A", "z=Z"], &["z=Z"])?;
+    assert_eq!(r, want(&["b=A", "z=Z"]));
+    Ok(())
+}
+
+#[rstest]
+fn merge_rename_with_an_unchanged_copy_loses_nothing(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 7) Uniqueness is among the files that side removed and added: `keep`, unchanged, isn't a candidate, as in
+    // git's rename detection. Ours moved a to b, so theirs' edit of a follows it; every version is still in the tree.
+    let (r, c) = merge3(set_up_repo?, &["a=A", "keep=A"], &["b=A", "keep=A"], &["a=T", "keep=A"])?;
+    assert_eq!(r, want(&["b=T", "keep=A"]));
+    assert_eq!(renamed(&c), [("a".into(), "b".into())]);
+    Ok(())
+}
+
+#[rstest]
+fn merge_ambiguous_renames_are_not_followed(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (two removed files with the same content: no rename; theirs' edit stays at its path)
+    let (r, c) = merge3(set_up_repo?, &["a=A", "b=A"], &["c=A"], &["a=T", "b=A"])?;
+    assert_eq!(r, want(&["a=T", "c=A"]));
+    assert!(renamed(&c).is_empty(), "{c:?}");
+    Ok(())
+}
+
+// ---- conflict names (item 4)
+
+#[rstest]
+fn merge_conflict_copy_names_never_collide(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, c) = merge3(set_up_repo?, &["a=A", "a.copy=C"], &["a=O", "a.copy=C"], &["a=T", "a.copy=C"])?;
+    let [(path, ours_at)] = both(&c).try_into().expect("one conflict");
+    assert_eq!(path, "a");
+    assert_ne!(ours_at, "a.copy");
+    assert_eq!(r.get(&ours_at).map(String::as_str), Some("O"));
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(r["a"], "T");
+    assert_eq!(r["a.copy"], "C");
+    Ok(())
+}
+
+#[rstest]
+fn merge_refuses_a_suffix_that_isnt_a_name(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let (b, o, t) = (tree(&ids, &["a=A"])?, tree(&ids, &["a=O"])?, tree(&ids, &["a=T"])?);
+    let repo = ids.to_indexed()?;
+    for bad in ["", "/copy", "x/y", "a\0b"] {
+        assert!(repo.merge3_trees(Some(b), o, t, bad, true).is_err(), "suffix {bad:?}");
+    }
+    Ok(())
+}
+
+// ---- files and directories at one name (items 5, 8, 9)
+
+#[rstest]
+fn merge_rename_into_a_path_that_became_a_file_keeps_both(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 5: base a=A, ours d/b=A, theirs a=T and the file d=D)
+    let (r, c) = merge3(set_up_repo?, &["a=A"], &["d/b=A"], &["a=T", "d=D"])?;
+    assert_eq!(r, want(&["d=D", "d.copy/b=T"]));
+    assert_eq!(both(&c), [("d".into(), "d.copy".into())]);
+    assert_eq!(renamed(&c), [("a".into(), "d.copy/b".into())]);
+    Ok(())
+}
+
+#[rstest]
+fn merge_file_vs_directory_keeps_both(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (theirs keeps the name; ours' version moves to the copy)
+    let (r, _) = merge3(set_up_repo?, &["k=K"], &["d=O", "k=K"], &["d/a=T", "k=K"])?;
+    assert_eq!(r, want(&["d/a=T", "d.copy=O", "k=K"]));
+    let (r, _) = merge3(set_up_repo_again()?, &["k=K"], &["d/a=O", "k=K"], &["d=T", "k=K"])?;
+    assert_eq!(r, want(&["d=T", "d.copy/a=O", "k=K"]));
+    Ok(())
+}
+
+#[rstest]
+fn merge_edit_under_a_directory_the_other_side_replaced_keeps_both(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, _) = merge3(set_up_repo?, &["d/a=A"], &["d/a=O"], &["d=T"])?;
+    assert_eq!(r, want(&["d=T", "d.copy/a=O"]));
+    Ok(())
+}
+
+#[rstest]
+fn merge_mode_change_is_kept_with_or_without_other_edits(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 9)
+    let (r, _) = merge3(set_up_repo?, &["a=A", "b=B"], &["a=A!x", "b=B"], &["a=A", "b=B2"])?;
+    assert_eq!(r, want(&["a=A!x", "b=B2"]));
+    let (r, _) = merge3(set_up_repo_again()?, &["a=A", "b=B"], &["a=A!x", "b=B"], &["a=A", "b=B"])?;
+    assert_eq!(r, want(&["a=A!x", "b=B"]));
+    Ok(())
+}
+
+#[rstest]
+fn merge_a_touched_file_is_not_a_change(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 9: only d/a's mtime changed on ours, while theirs replaced d with a file)
+    let (r, c) = merge3(set_up_repo?, &["d/a=A"], &["d/a=A@5"], &["d=D"])?;
+    assert_eq!(r, want(&["d=D"]));
+    assert!(c.is_empty(), "{c:?}");
+    Ok(())
+}
+
+#[rstest]
+fn merge_keeps_empty_directories(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, _) = merge3(set_up_repo?, &["k=K"], &["e/", "k=K"], &["k=K", "f/"])?;
+    assert_eq!(r, want(&["e/", "f/", "k=K"]));
+    let (r, _) = merge3(set_up_repo_again()?, &["e/"], &["e/x=X"], &["e/"])?;
+    assert_eq!(r, want(&["e/x=X"]));
+    Ok(())
+}
+
+// ---- merges of edited trees (unchanged subtrees keep their ids, so the shortcuts run)
+
+#[rstest]
+fn merge_of_edited_trees_follows_renames_and_shortcuts(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let src = tree(&ids, &["d/a=A", "same/x=X", "k=K"])?;
+    let edits = tree(&ids, &["T=T"])?;
+    let repo = ids.to_indexed()?;
+    let a = repo.node_from_path(src, Path::new("v/d/a"))?;
+    let t = repo.node_from_path(edits, Path::new("v/T"))?;
+    let ours = repo.edit_tree_paths(src, &[e("v/d/a", None), e("v/b", Some(a))])?;
+    let theirs = repo.edit_tree_paths(src, &[e("v/d/a", Some(t))])?;
+    let repo = repo.to_indexed()?;
+    let (id, c) = repo.merge3_trees(Some(src), ours, theirs, ".copy", false)?;
+    let repo = repo.to_indexed()?;
+    // (ours left an empty d/ behind, which stays)
+    assert_eq!(read(&repo, id)?, want(&["b=T", "d/", "k=K", "same/x=X"]));
+    assert_eq!(renamed(&c), [("d/a".into(), "b".into())]);
+    // (one side unchanged: the merge is the other side, exactly)
+    assert_eq!(repo.merge3_trees(Some(src), src, theirs, ".copy", true)?.0, theirs);
+    assert_eq!(repo.merge3_trees(Some(src), ours, src, ".copy", true)?.0, ours);
+    Ok(())
+}
+
+#[rstest]
+fn merge_dry_run_saves_nothing(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let (b, o, t) = (tree(&ids, &["a=A"])?, tree(&ids, &["a=O"])?, tree(&ids, &["a=T"])?);
+    let repo = ids.to_indexed()?;
+    let (id, _) = repo.merge3_trees(Some(b), o, t, ".copy", true)?;
+    let repo = repo.to_indexed()?;
+    assert!(read(&repo, id).is_err(), "a dry run's tree isn't in the repository");
+    let (id2, _) = repo.merge3_trees(Some(b), o, t, ".copy", false)?;
+    assert_eq!(id, id2);
+    let repo = repo.to_indexed()?;
+    assert_eq!(read(&repo, id)?, want(&["a=T", "a.copy=O"]));
+    Ok(())
+}
+
+// ---- diffs (items 3, 8)
+
+fn diff(repo: RepoOpen, a: &[&str], b: &[&str]) -> Result<Vec<String>> {
+    let ids = repo.to_indexed_ids()?;
+    let (a, b) = (tree(&ids, a)?, tree(&ids, b)?);
+    let repo = ids.to_indexed()?;
+    Ok(repo
+        .diff_trees(Some(a), b)?
+        .iter()
+        .map(|c| match c {
+            TreeChange::Added(p) => format!("+{}", s(p)),
+            TreeChange::Removed(p) => format!("-{}", s(p)),
+            TreeChange::Modified(p) => format!("M{}", s(p)),
+            TreeChange::Renamed { from, to } => format!("R{}>{}", s(from), s(to)),
+        })
+        .collect())
+}
+
+#[rstest]
+fn diff_sees_both_sides_of_a_file_directory_change(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    assert_eq!(diff(set_up_repo?, &["d/a=A"], &["d=D"])?, ["+d", "-d/a"]);
+    assert_eq!(diff(set_up_repo_again()?, &["d=D"], &["d/a=A"])?, ["-d", "+d/a"]);
+    assert_eq!(diff(set_up_repo_again()?, &["d/a=A"], &["b=A", "d=D"])?, ["Rd/a>b", "+d"]);
+    Ok(())
+}
+
+#[rstest]
+fn diff_of_a_copy_with_a_replacement(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    assert_eq!(diff(set_up_repo?, &["a=A"], &["a=B", "b=A"])?, ["Ma", "+b"]);
+    assert_eq!(diff(set_up_repo_again()?, &["a=A", "b=B"], &["a=B", "b=A"])?, ["Ma", "Mb"]);
+    Ok(())
+}
+
+// ---- path edits (items 10, 11)
+
+fn e(p: &str, node: Option<Node>) -> PathEdit {
+    PathEdit { path: PathBuf::from(p), node }
+}
+
+#[rstest]
+fn edit_paths_add_replace_remove(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let src = tree(&ids, &["d/a=A", "k=K"])?;
+    let more = tree(&ids, &["n=N"])?;
+    let repo = ids.to_indexed()?;
+    let n = repo.node_from_path(more, Path::new("v/n"))?;
+    let t = repo.edit_tree_paths(src, &[e("v/d/new", Some(n.clone())), e("v/k", Some(n.clone())), e("v/d/a", None)])?;
+    let repo = repo.to_indexed()?;
+    assert_eq!(read(&repo, t)?, want(&["d/new=N", "k=N"]));
+    assert!(repo.edit_tree_paths(src, &[e("v/missing/x", Some(n))]).is_err(), "a parent that isn't there");
+    Ok(())
+}
+
+#[rstest]
+fn edit_paths_refuses_overlapping_edits(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let src = tree(&ids, &["d/a=A", "k=K"])?;
+    let repo = ids.to_indexed()?;
+    let k = repo.node_from_path(src, Path::new("v/k"))?;
+    let d = repo.node_from_path(src, Path::new("v/d"))?;
+    for edits in [
+        vec![e("v/d", Some(k.clone())), e("v/d/a", Some(k.clone()))],
+        vec![e("v/d", None), e("v/d/x", Some(k.clone()))],
+        vec![e("v/n", Some(d.clone())), e("v/n/x", Some(k.clone()))],
+        vec![e("v/k", None), e("v/k", Some(k.clone()))],
+    ] {
+        assert!(repo.edit_tree_paths(src, &edits).is_err(), "{:?}", edits.iter().map(|e| &e.path).collect::<Vec<_>>());
+    }
+    Ok(())
+}
+
+#[rstest]
+fn edit_paths_refuses_unusable_nodes_and_absolute_paths(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let src = tree(&ids, &["d/a=A", "k=K"])?;
+    let repo = ids.to_indexed()?;
+    let mut k = repo.node_from_path(src, Path::new("v/k"))?;
+    assert!(repo.edit_tree_paths(src, &[e("/v/d/b", Some(k.clone()))]).is_err(), "an absolute path");
+    k.content = Some(vec![rustic_core::DataId::default()]);
+    assert!(repo.edit_tree_paths(src, &[e("v/d/b", Some(k))]).is_err(), "a data blob the index doesn't have");
+    Ok(())
+}
+
+// ---- racy files (items 13, 14)
+
+fn backup_racy(repo: &Ids, dir: &Path, parent: Option<&SnapshotFile>, racy: bool, reuse_hardlinks: bool) -> Result<SnapshotFile> {
+    let mut parent = ParentOptions::default().ignore_ctime(true).parents(parent.map(|p| vec![p.id.to_string()]).unwrap_or_default());
+    if racy {
+        parent = parent.racy_since(Some(rustic_core::jiff::Timestamp::MIN));
+    }
+    let opts = BackupOptions::default()
+        .as_path(PathBuf::from("v"))
+        .parent_opts(parent)
+        .reuse_hardlinks(reuse_hardlinks);
+    Ok(repo.backup(&opts, &PathList::from_iter([dir.to_path_buf()]), SnapshotFile::default())?)
+}
+
+fn set_mtime(f: &Path, t: SystemTime) -> Result<()> {
+    fs::File::options().write(true).open(f)?.set_modified(t)?;
+    Ok(())
+}
+
+#[rstest]
+fn hash_all_rereads_a_file_with_a_mtime_before_the_epoch(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let dir = tempdir()?;
+    let f = dir.path().join("a");
+    let before_epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+    fs::write(&f, "AAAA")?;
+    set_mtime(&f, before_epoch)?;
+    let first = backup_racy(&repo, dir.path(), None, false, false)?;
+    let repo = repo.drop_index().to_indexed_ids()?;
+    fs::write(&f, "TTTT")?;
+    set_mtime(&f, before_epoch)?;
+    let snap = backup_racy(&repo, dir.path(), Some(&first), true, false)?;
+    let summary = snap.summary.clone().expect("a summary");
+    assert_eq!((summary.files_rehashed, summary.files_changed), (1, 1));
+    let repo = repo.to_indexed()?;
+    let mut buf = Vec::new();
+    repo.dump(&repo.node_from_path(snap.tree, Path::new("v/a"))?, &mut buf)?;
+    assert_eq!(buf, b"TTTT");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn hard_links_read_once_count_one_rehash(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let dir = tempdir()?;
+    let f = dir.path().join("a");
+    fs::write(&f, "AAAA")?;
+    fs::hard_link(&f, dir.path().join("b"))?;
+    let first = backup_racy(&repo, dir.path(), None, false, true)?;
+    let repo = repo.drop_index().to_indexed_ids()?;
+    let snap = backup_racy(&repo, dir.path(), Some(&first), true, true)?;
+    let summary = snap.summary.clone().expect("a summary");
+    assert_eq!((summary.files_rehashed, summary.files_unmodified), (1, 2));
+    let snap = backup_racy(&repo, dir.path(), Some(&first), true, false)?;
+    assert_eq!(snap.summary.clone().expect("a summary").files_rehashed, 2, "without reuse both are read");
+    Ok(())
+}
+
+// ---- more shapes
+
+#[rstest]
+fn merge_without_a_base_keeps_both_of_everything_that_differs(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let (o, t) = (tree(&ids, &["a=O", "k=K", "x=X"])?, tree(&ids, &["a=T", "k=K", "y=Y"])?);
+    let repo = ids.to_indexed()?;
+    let (id, c) = repo.merge3_trees(None, o, t, ".copy", false)?;
+    let repo = repo.to_indexed()?;
+    assert_eq!(read(&repo, id)?, want(&["a=T", "a.copy=O", "k=K", "x=X", "y=Y"]));
+    assert_eq!(both(&c), [("a".into(), "a.copy".into())]);
+    Ok(())
+}
+
+#[rstest]
+fn merge_one_file_renamed_two_ways_keeps_both(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, _) = merge3(set_up_repo?, &["a=A", "k=K"], &["b=A", "k=K"], &["c=A", "k=K"])?;
+    assert_eq!(r, want(&["b=A", "c=A", "k=K"]));
+    Ok(())
+}
+
+#[rstest]
+fn merge_theirs_rename_carries_our_edit(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let (r, c) = merge3(set_up_repo?, &["a=A", "k=K"], &["a=O", "k=K"], &["d/b=A", "k=K"])?;
+    assert_eq!(r, want(&["d/b=O", "k=K"]));
+    assert!(matches!(c.as_slice(), [MergeConflict::Renamed { by: "theirs", .. }]), "{c:?}");
+    Ok(())
+}

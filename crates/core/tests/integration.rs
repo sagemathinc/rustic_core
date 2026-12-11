@@ -42,6 +42,7 @@ mod integration {
     mod restore;
     mod restored;
     mod rewrite;
+    mod sbcloud;
     mod snapshots;
     mod vfs;
     use super::*;
