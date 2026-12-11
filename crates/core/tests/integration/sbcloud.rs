@@ -709,3 +709,174 @@ fn edit_paths_refuses_a_file_whose_blobs_dont_make_its_size(set_up_repo: Result<
     assert!(repo.edit_tree_paths(src, &[e("v/k2", Some(k))]).is_ok(), "a consistent node");
     Ok(())
 }
+
+// ---- Codex fix-check on items 1 and 4: the general cases, and property tests over random inputs
+
+/// A small deterministic generator (no seed from the environment: every run checks the same cases).
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % n
+    }
+}
+
+fn linked(n: &Node, inode: u64, links: u64) -> Node {
+    let mut n = n.clone();
+    n.meta.device_id = 1;
+    n.meta.inode = inode;
+    n.meta.links = links;
+    n
+}
+
+/// Restore `tree` and check every file restores with the bytes the tree records for it.
+fn restores_as_recorded(repo: &Full, tree: TreeId) -> Result<BTreeMap<String, String>> {
+    let recorded = read(repo, tree)?;
+    let out = restore(repo, tree)?;
+    for (k, v) in &recorded {
+        if k.ends_with('/') {
+            continue;
+        }
+        let got = fs::read_to_string(out.path().join("v").join(k))?;
+        assert_eq!(&got, v.trim_end_matches("!x"), "{k} restored with other bytes");
+    }
+    Ok(recorded)
+}
+
+#[rstest]
+fn merge_hard_link_groups_across_sides_restore_their_own_bytes(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (the fix-check's case: base a, b, c, z linked with A; ours rewrote b and c to O, keeping the recorded inode,
+    //  while theirs kept that inode for a and z and wrote b and c to T)
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let src = tree(&ids, &["k=K"])?;
+    let pool = tree(&ids, &["A=A", "O=O", "T=T"])?;
+    let repo = ids.to_indexed()?;
+    let node = |c: &str| repo.node_from_path(pool, Path::new(&format!("v/{c}")));
+    let (a, o, t) = (node("A")?, node("O")?, node("T")?);
+    let mk = |files: &[(&str, &Node, u64, u64)]| repo.edit_tree_paths(src, &files.iter().map(|(p, n, i, l)| e(&format!("v/{p}"), Some(linked(n, *i, *l)))).collect::<Vec<_>>());
+    let base = mk(&[("a", &a, 7, 4), ("b", &a, 7, 4), ("c", &a, 7, 4), ("z", &a, 7, 4)])?;
+    let ours = mk(&[("a", &a, 8, 2), ("b", &o, 7, 2), ("c", &o, 7, 2), ("z", &a, 8, 2)])?;
+    let theirs = mk(&[("a", &a, 7, 2), ("b", &t, 9, 2), ("c", &t, 9, 2), ("z", &a, 7, 2)])?;
+    let repo = repo.to_indexed()?;
+    let (id, _) = repo.merge3_trees(Some(base), ours, theirs, ".copy", false)?;
+    let repo = repo.to_indexed()?;
+    let got = restores_as_recorded(&repo, id)?;
+    assert_eq!(got, want(&["a=A", "b=T", "b.copy=O", "c=T", "c.copy=O", "k=K", "z=A"]));
+    Ok(())
+}
+
+#[rstest]
+fn merge_property_random_hard_link_groups(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (six files, five contents; on each side, a file shares an inode with the files of its content (a mapping that
+    //  differs per side, so one inode names other bytes on another side) or has one of its own. The merge must be
+    //  the three-way result, and every file must restore with its bytes.)
+    const C: [&str; 5] = ["A", "B", "C", "O", "T"];
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let src = tree(&ids, &["k=K"])?;
+    let pool = tree(&ids, &["A=A", "B=B", "C=C", "O=O", "T=T"])?;
+    let mut repo = ids.to_indexed()?;
+    let pooled: Vec<Node> = C.iter().map(|c| repo.node_from_path(pool, Path::new(&format!("v/{c}")))).collect::<Result<_, _>>()?;
+    let mut rng = Lcg(17);
+    for case in 0..24 {
+        let base_c: Vec<usize> = (0..6).map(|_| rng.next(3) as usize).collect();
+        let side = |rng: &mut Lcg| -> Vec<usize> { base_c.iter().map(|&c| if rng.next(2) == 0 { c } else { rng.next(5) as usize }).collect() };
+        let (ours_c, theirs_c) = (side(&mut rng), side(&mut rng));
+        let mut trees = Vec::new();
+        for contents in [&base_c, &ours_c, &theirs_c] {
+            let shift = rng.next(5);
+            let edits: Vec<PathEdit> = contents
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    let inode = if rng.next(3) == 0 { 10 + i as u64 } else { (c as u64 + shift) % 5 + 1 };
+                    e(&format!("v/f{i}"), Some(linked(&pooled[c], inode, 2)))
+                })
+                .collect();
+            trees.push(repo.edit_tree_paths(src, &edits)?);
+        }
+        repo = repo.to_indexed()?;
+        let (id, _) = repo.merge3_trees(Some(trees[0]), trees[1], trees[2], ".copy", false)?;
+        repo = repo.to_indexed()?;
+        let got = restores_as_recorded(&repo, id)?;
+        let mut expect = vec!["k=K".to_string()];
+        for i in 0..6 {
+            let (b, o, t) = (base_c[i], ours_c[i], theirs_c[i]);
+            if o == b || o == t {
+                expect.push(format!("f{i}={}", C[t]));
+            } else if t == b {
+                expect.push(format!("f{i}={}", C[o]));
+            } else {
+                expect.push(format!("f{i}={}", C[t]));
+                expect.push(format!("f{i}.copy={}", C[o]));
+            }
+        }
+        assert_eq!(got, want(&expect.iter().map(String::as_str).collect::<Vec<_>>()), "case {case}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn merge_independent_directory_modes(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (the fix-check's case: ours changed d/p to 0700, theirs changed d/q to 0750)
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let mk = |p: u32, q: u32| -> Result<TreeId> {
+        let dir = tempdir()?;
+        write(dir.path(), &["d/p/x=X", "d/q/y=Y"])?;
+        set_dir_mode(&dir.path().join("d/p"), p)?;
+        set_dir_mode(&dir.path().join("d/q"), q)?;
+        tree_of_dir(&ids, dir.path())
+    };
+    let (b, o, t) = (mk(0o775, 0o775)?, mk(0o700, 0o775)?, mk(0o775, 0o750)?);
+    let repo = ids.to_indexed()?;
+    let (id, _) = repo.merge3_trees(Some(b), o, t, ".copy", false)?;
+    let repo = repo.to_indexed()?;
+    assert_eq!((dir_mode(&repo, id, "v/d/p")?, dir_mode(&repo, id, "v/d/q")?), (0o700, 0o750));
+    assert_eq!(read(&repo, id)?, want(&["d/p/x=X", "d/q/y=Y"]));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn merge_property_random_directory_modes(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (d and d/p0..d/p2, each with a random mode per side, sometimes with an edit inside: every directory's mode is
+    //  the three-way result for that directory alone)
+    const M: [u32; 4] = [0o700, 0o750, 0o755, 0o775];
+    const DIRS: [&str; 4] = ["d", "d/p0", "d/p1", "d/p2"];
+    let mut rng = Lcg(29);
+    let mut repo_open = Some(set_up_repo?);
+    for case in 0..10 {
+        let ids = repo_open.take().expect("a repository").to_indexed_ids()?;
+        let base_m: Vec<u32> = DIRS.iter().map(|_| M[rng.next(4) as usize]).collect();
+        let side = |rng: &mut Lcg| -> Vec<u32> { base_m.iter().map(|&m| if rng.next(2) == 0 { m } else { M[rng.next(4) as usize] }).collect() };
+        let (ours_m, theirs_m) = (side(&mut rng), side(&mut rng));
+        let edit = rng.next(4);
+        let mut trees = Vec::new();
+        for (k, modes) in [&base_m, &ours_m, &theirs_m].into_iter().enumerate() {
+            let dir = tempdir()?;
+            let x = if k == 2 && edit < 3 { format!("d/p{edit}/x=EDIT") } else { "d/p0/x=X".to_string() };
+            let mut spec = vec!["d/p0/x=X", "d/p1/x=X", "d/p2/x=X"];
+            if k == 2 && edit < 3 {
+                spec[edit as usize] = &x;
+            }
+            write(dir.path(), &spec)?;
+            for (d, m) in DIRS.iter().zip(modes.iter()).rev() {
+                set_dir_mode(&dir.path().join(d), *m)?;
+            }
+            trees.push(tree_of_dir(&ids, dir.path())?);
+            for d in DIRS {
+                set_dir_mode(&dir.path().join(d), 0o755)?;
+            }
+        }
+        let repo = ids.to_indexed()?;
+        let (id, _) = repo.merge3_trees(Some(trees[0]), trees[1], trees[2], ".copy", false)?;
+        let repo = repo.to_indexed()?;
+        for (i, d) in DIRS.iter().enumerate() {
+            let (b, o, t) = (base_m[i], ours_m[i], theirs_m[i]);
+            let want_mode = if o == b { t } else if t == b { o } else { t };
+            assert_eq!(dir_mode(&repo, id, &format!("v/{d}"))?, want_mode, "case {case}: {d} (base {b:o}, ours {o:o}, theirs {t:o})");
+        }
+        repo_open = Some(repo.drop_index());
+    }
+    Ok(())
+}
