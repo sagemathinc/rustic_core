@@ -219,7 +219,7 @@ fn edit_tree<BE: DecryptFullBackend, I: ReadGlobalIndex>(
             let (true, Some(subtree)) = (node.is_dir(), node.subtree) else {
                 return Err(invalid("`{path}` is not a directory", &at.join(&name)));
             };
-            let mut n = node.clone();
+            let mut n = node;
             n.subtree = Some(edit_tree(be, index, m, subtree, sub, &at.join(&name))?);
             out.push(n);
             continue;
