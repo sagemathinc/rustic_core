@@ -1045,4 +1045,31 @@ mod tests {
         let other = file("x", a);
         assert_eq!(first_lost(&changed, &[&other]), Some((&p, "theirs")));
     }
+
+    #[test]
+    fn the_loss_check_compares_type_not_just_content() {
+        // (a symlink has no content blobs, like a directory: a kept directory mustn't count as the dropped symlink)
+        let link = |name: &str, target: &str| {
+            Node::new_node(
+                OsStr::new(name),
+                NodeType::from_link(std::path::Path::new(target)),
+                Metadata::default(),
+            )
+        };
+        let p = PathBuf::from("v/l");
+        let tri = BTreeMap::from([(
+            p.clone(),
+            [
+                Some(link("l", "one")),
+                Some(link("l", "two")),
+                Some(link("l", "one")),
+            ],
+        )]);
+        let dir = Node::new_node(OsStr::new("d"), NodeType::Dir, Metadata::default());
+        assert_eq!(first_lost(&tri, &[&dir]), Some((&p, "ours")));
+        let other = link("l", "three");
+        assert_eq!(first_lost(&tri, &[&other]), Some((&p, "ours")));
+        let kept = link("l", "two");
+        assert_eq!(first_lost(&tri, &[&kept]), None);
+    }
 }
