@@ -83,6 +83,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
 
+      # (Windows runner images from 20261207 ship no unzip, which the action's tool installer needs:
+      #  "unzip: command not found", exit 127. Images up to 20261129 still had it.)
+      - name: Install unzip (Windows)
+        if: runner.os == 'Windows'
+        run: command -v unzip || choco install unzip --no-progress -y
+
       - name: Run Cross-CI action
         uses: rustic-rs/cross-ci-action@main
         with:
