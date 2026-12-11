@@ -292,10 +292,14 @@ impl GlobalIndex {
     /// # Errors
     ///
     /// * If an index file can't be read (for example one replaced by a prune): the caller lists instead.
-    pub fn from_ids(be: &impl DecryptReadBackend, ids: Vec<crate::repofile::indexfile::IndexId>, p: &Progress) -> RusticResult<Self> {
+    pub fn from_ids(
+        be: &impl DecryptReadBackend,
+        ids: Vec<crate::repofile::indexfile::IndexId>,
+        p: &Progress,
+    ) -> RusticResult<Self> {
         let mut collector = IndexCollector::new(IndexType::Full);
         p.set_title("reading index...");
-        for index in be.stream_list::<crate::repofile::IndexFile>(ids, p)? {
+        for index in be.stream_list::<IndexFile>(ids, p)? {
             collector.extend(index?.1.packs);
         }
         p.finish();

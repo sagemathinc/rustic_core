@@ -1003,15 +1003,6 @@ impl<S: Open> Repository<S> {
         Ok(())
     }
 
-    /// Save the given snapshots to the repository.
-    ///
-    /// # Arguments
-    ///
-    /// * `snaps` - The snapshots to save
-    ///
-    /// # Errors
-    ///
-    /// * If the file could not be serialized to json.
     /// Save one snapshot and return its id (`sb cloud`: the id goes into HEAD).
     ///
     /// # Errors
@@ -1023,6 +1014,15 @@ impl<S: Open> Repository<S> {
         Ok(SnapshotId::from(self.dbe().save_file(&snap)?))
     }
 
+    /// Save the given snapshots to the repository.
+    ///
+    /// # Arguments
+    ///
+    /// * `snaps` - The snapshots to save
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be serialized to json.
     pub fn save_snapshots(&self, mut snaps: Vec<SnapshotFile>) -> RusticResult<()> {
         for snap in &mut snaps {
             snap.id = SnapshotId::default();
@@ -1141,10 +1141,16 @@ impl<S: Open> Repository<S> {
     /// # Errors
     ///
     /// * If an id is malformed, or an index file that isn't cached can't be read.
-    pub fn to_indexed_from_ids(self, ids: &[String]) -> RusticResult<Repository<IndexedFullStatus>> {
+    pub fn to_indexed_from_ids(
+        self,
+        ids: &[String],
+    ) -> RusticResult<Repository<IndexedFullStatus>> {
         let ids = ids
             .iter()
-            .map(|s| s.parse::<crate::Id>().map(crate::repofile::indexfile::IndexId::from))
+            .map(|s| {
+                s.parse::<crate::Id>()
+                    .map(crate::repofile::indexfile::IndexId::from)
+            })
             .collect::<RusticResult<Vec<_>>>()?;
         let index = GlobalIndex::from_ids(self.dbe(), ids, &self.progress_counter(""))?;
         Ok(self.into_indexed_with_index(index))
@@ -1156,7 +1162,12 @@ impl<S: Open> Repository<S> {
     ///
     /// * If listing fails.
     pub fn list_index_ids(&self) -> RusticResult<Vec<String>> {
-        Ok(self.dbe().list(FileType::Index)?.into_iter().map(|id| id.to_hex().to_string()).collect())
+        Ok(self
+            .dbe()
+            .list(FileType::Index)?
+            .into_iter()
+            .map(|id| id.to_hex().to_string())
+            .collect())
     }
 
     /// Turn the repository into the `IndexedFull` state by reading and storing the index
@@ -1720,7 +1731,11 @@ impl<S: IndexedTree> Repository<S> {
     /// * If two edits overlap: one path twice, or a path and one below it.
     /// * If an inserted file names a data blob, or an inserted directory a tree, that the index doesn't have.
     /// * If an edit is below a node that isn't a directory, or below a missing directory.
-    pub fn edit_tree_paths(&self, root: TreeId, edits: &[commands::sbcloud::PathEdit]) -> RusticResult<TreeId> {
+    pub fn edit_tree_paths(
+        &self,
+        root: TreeId,
+        edits: &[commands::sbcloud::PathEdit],
+    ) -> RusticResult<TreeId> {
         commands::sbcloud::edit_paths(self, root, edits)
     }
 
@@ -1731,7 +1746,11 @@ impl<S: IndexedTree> Repository<S> {
     /// # Errors
     ///
     /// * If a tree can't be read.
-    pub fn diff_trees(&self, a: Option<TreeId>, b: TreeId) -> RusticResult<Vec<commands::sbcloud::TreeChange>> {
+    pub fn diff_trees(
+        &self,
+        a: Option<TreeId>,
+        b: TreeId,
+    ) -> RusticResult<Vec<commands::sbcloud::TreeChange>> {
         commands::sbcloud::diff_trees(self, a, b)
     }
 

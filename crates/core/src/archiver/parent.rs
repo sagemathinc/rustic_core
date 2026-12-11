@@ -139,6 +139,7 @@ impl Parent {
     ///   files with a ctime before this cutoff were written by the restore.
     /// * `detect_moves` - Find a moved directory's parent trees by its inode,
     ///   with at most this many entries in the directory index.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         be: &impl DecryptReadBackend,
         index: &impl ReadGlobalIndex,
