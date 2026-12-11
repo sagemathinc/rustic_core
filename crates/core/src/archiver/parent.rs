@@ -36,6 +36,8 @@ pub struct Parent {
     /// or below such a directory: nothing from the parent applies.
     below_boundary: bool,
     /// Ignore ctime when comparing nodes.
+    /// Parent nodes with a recorded mtime at or after this are never matched (racy files: `ParentOptions::racy_since`).
+    racy_since: Option<Timestamp>,
     ignore_ctime: bool,
     /// Ignore inode number when comparing nodes.
     ignore_inode: bool,
@@ -140,6 +142,7 @@ impl Parent {
         ignore_ctime: bool,
         ignore_inode: bool,
         restored_before: Option<Timestamp>,
+        racy_since: Option<Timestamp>,
         detect_moves: Option<usize>,
     ) -> Self {
         // if tree_id is given, try to load tree from backend.
@@ -172,6 +175,7 @@ impl Parent {
             ignore_ctime,
             ignore_inode,
             restored_before,
+            racy_since,
             detect_moves,
             dir_inodes: None,
             last_vouch: Vouch::Nothing,
@@ -363,6 +367,7 @@ impl Parent {
         let restored = self.restored_unchanged(node);
         let ignore_ctime = self.ignore_ctime || restored;
         let ignore_inode = self.ignore_inode || restored;
+        let racy_since = self.racy_since;
 
         // a node on another filesystem than the backup root (see `set_dir`)
         if node.is_other_filesystem() {
@@ -384,6 +389,12 @@ impl Parent {
                         && Self::vouches_for_content(false, false, p_node, node);
                 }
 
+                // (racy: recorded within the parent's scan tick, so size and mtime prove nothing)
+                if let Some(racy) = racy_since {
+                    if p_meta.mtime.is_none_or(|m| m >= racy) {
+                        return false;
+                    }
+                }
                 let match_ctime =
                     ignore_ctime || p_meta.ctime.zip(meta.ctime).is_none_or(|(x, y)| x == y);
                 let match_inode = ignore_inode

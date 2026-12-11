@@ -105,6 +105,14 @@ pub struct ParentOptions {
     #[serde_as(as = "Option<DisplayFromStr>")]
     #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
     pub restored_before: Option<Timestamp>,
+    /// Racy files (git's "racy git" rule, for `sb cloud`): a parent node whose recorded mtime is at or after
+    /// TIME is never trusted, so its file is read and hashed again (deduplication keeps an unchanged one from being
+    /// uploaded).  Set TIME to the parent's own backup start: a file written within the same timestamp tick as that
+    /// scan read it can have the same size and mtime as recorded and different content.  A TIME at or before every
+    /// mtime (the Unix epoch) re-reads every file while keeping the parent (`sb cloud --hash`).
+    #[cfg_attr(feature = "clap", clap(long, value_name = "TIME"))]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    pub racy_since: Option<Timestamp>,
 
     /// Find the parent of a moved or renamed directory by its inode: a
     /// directory that has no parent directory with its inode at its path also
@@ -251,6 +259,7 @@ impl ParentOptions {
                 self.ignore_ctime,
                 self.ignore_inode,
                 self.restored_cutoff(),
+                self.racy_since,
                 (self.detect_moves && detect_moves_ok).then(|| {
                     self.detect_moves_max_entries
                         .unwrap_or(DETECT_MOVES_MAX_ENTRIES)
