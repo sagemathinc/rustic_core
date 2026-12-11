@@ -50,7 +50,7 @@ use crate::{
             snapshots::{RepairSnapshotsOptions, repair_snapshots},
         },
         repoinfo::{IndexInfos, RepoFileInfos},
-        restore::{RestoreOptions, RestorePlan, collect_and_prepare, restore_repository},
+        restore::{RestoreOptions, RestorePlan, TrustFn, collect_and_prepare, restore_repository},
         rewrite::{RewriteOptions, rewrite_snapshots, rewrite_snapshots_and_trees},
     },
     crypto::aespoly1305::Key,
@@ -1938,7 +1938,25 @@ impl<S: IndexedFull> Repository<S> {
         dest: &LocalDestination,
         dry_run: bool,
     ) -> RusticResult<RestorePlan> {
-        collect_and_prepare(self, *opts, node_streamer, dest, dry_run)
+        collect_and_prepare(self, *opts, node_streamer, dest, dry_run, None)
+    }
+
+    /// Like [`Repository::prepare_restore`], but an existing file whose size and mtime match its node is trusted
+    /// (not read) only if `trust` returns true for it; otherwise it is read and compared. A dry run calls `trust`
+    /// the same way, so its plan counts what the restore would read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Repository::prepare_restore`].
+    pub fn prepare_restore_trusting(
+        &self,
+        opts: &RestoreOptions,
+        node_streamer: impl Iterator<Item = RusticResult<(PathBuf, Node)>>,
+        dest: &LocalDestination,
+        dry_run: bool,
+        trust: &mut TrustFn<'_>,
+    ) -> RusticResult<RestorePlan> {
+        collect_and_prepare(self, *opts, node_streamer, dest, dry_run, Some(trust))
     }
 
     /// Copy the given `snapshots` to `repo_dest`.

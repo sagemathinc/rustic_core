@@ -299,3 +299,80 @@ fn restore_without_delete_fails_on_a_directory_it_cannot_create(
     );
     Ok(())
 }
+
+#[rstest]
+#[cfg(target_os = "linux")]
+fn a_trust_predicate_decides_which_matching_files_are_read(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    let source = TestSource::new(tempdir()?);
+    let odd = OsStr::from_bytes(b"odd\xff");
+    for name in [OsStr::new("kept"), OsStr::new("read"), odd] {
+        fs::write(source.path().join(name), "AAAA")?;
+    }
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let restore_dir = tempdir()?;
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let opts = RestoreOptions::default().no_ownership(true);
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    repo.restore(plan, &opts, ls, &dest)?;
+
+    // Other bytes, same size and mtime, in all three: only what the predicate refuses to trust is read.
+    let target = restore_dir.path().join("test");
+    for name in [OsStr::new("kept"), OsStr::new("read"), odd] {
+        let p = target.join(name);
+        let mtime = fs::metadata(&p)?.modified()?;
+        fs::write(&p, "BBBB")?;
+        fs::File::options()
+            .write(true)
+            .open(&p)?
+            .set_modified(mtime)?;
+    }
+    let mut seen = vec![];
+    let mut trust = |path: &Path, node: &rustic_core::repofile::Node, meta: &fs::Metadata| {
+        assert_eq!(meta.len(), node.meta.size);
+        seen.push(path.to_path_buf());
+        path.file_name() == Some(OsStr::new("kept"))
+    };
+    for dry_run in [true, false] {
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let plan = repo.prepare_restore_trusting(&opts, ls.clone(), &dest, dry_run, &mut trust)?;
+        assert_eq!(plan.stats.files.unchanged, 1, "dry run {dry_run}");
+        assert_eq!(plan.stats.files.modify, 2, "dry run {dry_run}");
+        if !dry_run {
+            repo.restore(plan, &opts, ls, &dest)?;
+        }
+    }
+    // the predicate saw each name exactly, once per run, non-UTF-8 bytes included
+    assert_eq!(seen.len(), 6);
+    seen.sort();
+    seen.dedup();
+    let mut want = vec![
+        PathBuf::from("test/kept"),
+        PathBuf::from("test/read"),
+        Path::new("test").join(odd),
+    ];
+    want.sort();
+    assert_eq!(seen, want);
+    assert_eq!(fs::read(target.join("kept"))?, b"BBBB");
+    assert_eq!(fs::read(target.join("read"))?, b"AAAA");
+    assert_eq!(fs::read(target.join(odd))?, b"AAAA");
+
+    // without a predicate, size and mtime are trusted as before
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls, &dest, true)?;
+    assert_eq!(plan.stats.files.unchanged, 3);
+    Ok(())
+}

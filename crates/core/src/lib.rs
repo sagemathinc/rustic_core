@@ -171,7 +171,9 @@ pub use crate::{
         prune::{LimitOption, PruneOptions, PrunePlan, PruneStats},
         repair::{index::RepairIndexOptions, snapshots::RepairSnapshotsOptions},
         repoinfo::{BlobInfo, IndexInfos, PackInfo, RepoFileInfo, RepoFileInfos},
-        restore::{FileDirStats, RestoreOptions, RestorePlan, RestoreStats, SparseRestore},
+        restore::{
+            FileDirStats, RestoreOptions, RestorePlan, RestoreStats, SparseRestore, TrustFn,
+        },
         rewrite::RewriteOptions,
         sbcloud::{MergeConflict, PathEdit, TreeChange},
     },

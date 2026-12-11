@@ -69,6 +69,12 @@ pub struct RestoreOptions {
     pub sparse: Option<SparseRestore>,
 }
 
+/// Decides whether an existing file whose size and mtime match its node is trusted (not read).
+///
+/// Called with the file's path relative to the destination, its node, and the open file's metadata; false makes the
+/// restore read and compare the file, as `verify_existing` does for every file.
+pub type TrustFn<'a> = dyn FnMut(&std::path::Path, &Node, &std::fs::Metadata) -> bool + 'a;
+
 #[derive(Serialize, Default, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 /// How zero ranges are written during restore.
@@ -182,6 +188,7 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
     mut node_streamer: impl Iterator<Item = RusticResult<(PathBuf, Node)>>,
     dest: &LocalDestination,
     dry_run: bool,
+    mut trust: Option<&mut TrustFn<'_>>,
 ) -> RusticResult<RestorePlan> {
     let p = repo.progress_spinner("collecting file information...");
     let dest_path = dest.path("").map_err(|err| {
@@ -303,7 +310,14 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                 // collect blobs needed for restoring
                 match (
                     exists,
-                    restore_infos.add_file(dest, node, path.clone(), repo, opts.verify_existing)?,
+                    restore_infos.add_file(
+                        dest,
+                        node,
+                        path.clone(),
+                        repo,
+                        opts.verify_existing,
+                        trust.as_deref_mut(),
+                    )?,
                 ) {
                     // Note that exists = false and Existing or Verified can happen if the file is changed between scanning the dir
                     // and calling add_file. So we don't care about exists but trust add_file here.
@@ -823,6 +837,7 @@ impl RestorePlan {
     /// * `name` - The name of the file.
     /// * `repo` - The repository to restore.
     /// * `ignore_mtime` - If true, ignore the modification time of the file.
+    /// * `trust` - If given, a file whose size and mtime match is trusted only if it returns true.
     ///
     /// # Errors
     ///
@@ -834,6 +849,7 @@ impl RestorePlan {
         name: PathBuf,
         repo: &Repository<S>,
         ignore_mtime: bool,
+        trust: Option<&mut TrustFn<'_>>,
     ) -> RusticResult<AddFileResult> {
         let mut open_file = dest.get_matching_file(&name, file.meta.size);
 
@@ -875,7 +891,10 @@ impl RestorePlan {
                     .modified()
                     .ok()
                     .and_then(|t| Timestamp::try_from(t).ok());
-                if meta.len() == file.meta.size && mtime == file.meta.mtime {
+                if meta.len() == file.meta.size
+                    && mtime == file.meta.mtime
+                    && trust.is_none_or(|trust| trust(&name, file, &meta))
+                {
                     // File exists with fitting mtime => we suspect this file is ok!
                     debug!("file {} exists with suitable size and mtime, accepting it!",name.display());
                     self.matched_size += file.meta.size;
