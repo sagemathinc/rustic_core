@@ -567,3 +567,145 @@ fn merge_theirs_rename_carries_our_edit(set_up_repo: Result<RepoOpen>) -> Result
     assert!(matches!(c.as_slice(), [MergeConflict::Renamed { by: "theirs", .. }]), "{c:?}");
     Ok(())
 }
+
+// ---- Codex round 2 (the final round's six items)
+
+/// A backup of `dir` as it is now (as `v/`).
+fn tree_of_dir(repo: &Ids, dir: &Path) -> Result<TreeId> {
+    let opts = BackupOptions::default()
+        .as_path(PathBuf::from("v"))
+        .parent_opts(ParentOptions::default().force(true));
+    Ok(repo.backup(&opts, &PathList::from_iter([dir.to_path_buf()]), SnapshotFile::default())?.tree)
+}
+
+/// Restore `tree` into a fresh directory; returns it (its `v/` holds the files).
+fn restore(repo: &Full, tree: TreeId) -> Result<tempfile::TempDir> {
+    use rustic_core::{LocalDestination, RestoreOptions};
+    let target = tempdir()?;
+    let ls = repo.ls(&root(tree), &LsOptions::default().recursive(true))?;
+    let dest = LocalDestination::new(target.path().to_str().expect("utf-8"), true, false)?;
+    let opts = RestoreOptions::default();
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    repo.restore(plan, &opts, ls, &dest)?;
+    Ok(target)
+}
+
+#[cfg(unix)]
+#[rstest]
+fn merge_conflict_copies_of_hard_links_restore_as_their_own_files(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 1: one directory, its hard-linked a and b rewritten in place, so every backup records the same inode)
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let dir = tempdir()?;
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    fs::write(&a, "A")?;
+    fs::hard_link(&a, &b)?;
+    let base = tree_of_dir(&ids, dir.path())?;
+    fs::write(&a, "O")?;
+    let ours = tree_of_dir(&ids, dir.path())?;
+    fs::write(&a, "T")?;
+    let theirs = tree_of_dir(&ids, dir.path())?;
+    let repo = ids.to_indexed()?;
+    let (id, _) = repo.merge3_trees(Some(base), ours, theirs, ".copy", false)?;
+    let repo = repo.to_indexed()?;
+    assert_eq!(read(&repo, id)?, want(&["a=T", "a.copy=O", "b=T", "b.copy=O"]));
+    let out = restore(&repo, id)?;
+    let got: Vec<String> = ["a", "a.copy", "b", "b.copy"].iter().map(|n| fs::read_to_string(out.path().join("v").join(n))).collect::<Result<_, _>>()?;
+    assert_eq!(got, ["T", "O", "T", "O"]);
+    Ok(())
+}
+
+#[rstest]
+fn merge_followed_rename_keeps_the_renaming_sides_priority(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 2: ours renamed a to d, theirs edited a and made d a directory: theirs keeps d, the followed file moves)
+    let (r, c) = merge3(set_up_repo?, &["a=A"], &["d=A"], &["a=T", "d/b=B"])?;
+    assert_eq!(r, want(&["d/b=B", "d.copy=T"]));
+    assert_eq!(renamed(&c), [("a".into(), "d.copy".into())]);
+    // (reversed: theirs renamed a to d, ours edited a and made d a directory: the renamed file keeps d)
+    let (r, c) = merge3(set_up_repo_again()?, &["a=A"], &["a=O", "d/b=B"], &["d=A"])?;
+    assert_eq!(r, want(&["d=O", "d.copy/b=B"]));
+    assert_eq!(renamed(&c), [("a".into(), "d".into())]);
+    Ok(())
+}
+
+#[rstest]
+fn merge_keeps_a_directory_both_sides_kept(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 3: each side deleted a different file of d; both kept d)
+    let (r, c) = merge3(set_up_repo?, &["d/a=A", "d/b=B", "k=K"], &["d/b=B", "k=K"], &["d/a=A", "k=K"])?;
+    assert_eq!(r, want(&["d/", "k=K"]));
+    assert!(c.is_empty(), "{c:?}");
+    // (a side that deleted d itself: d goes)
+    let (r, _) = merge3(set_up_repo_again()?, &["d/a=A", "k=K"], &["k=K"], &["d/a=A", "k=K"])?;
+    assert_eq!(r, want(&["k=K"]));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_dir_mode(d: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(d, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn dir_mode(repo: &Full, tree: TreeId, path: &str) -> Result<u32> {
+    Ok(repo.node_from_path(tree, Path::new(path))?.meta.mode.unwrap_or(0) & 0o777)
+}
+
+#[cfg(unix)]
+#[rstest]
+fn merge_keeps_directory_modes(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 4: ours changed d's mode, theirs edited d/a)
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let mk = |spec: &[&str], mode: u32| -> Result<TreeId> {
+        let dir = tempdir()?;
+        write(dir.path(), spec)?;
+        if dir.path().join("d").is_dir() {
+            set_dir_mode(&dir.path().join("d"), mode)?;
+        }
+        tree_of_dir(&ids, dir.path())
+    };
+    let (b, o, t) = (mk(&["d/a=A"], 0o775)?, mk(&["d/a=A"], 0o700)?, mk(&["d/a=B"], 0o775)?);
+    // (a file/directory conflict: ours' directory d, mode 0700, moves to d.copy with its mode)
+    let (b2, o2, t2) = (mk(&["k=K"], 0o775)?, mk(&["d/a=O", "k=K"], 0o700)?, mk(&["d=T", "k=K"], 0o775)?);
+    let repo = ids.to_indexed()?;
+    let (id, _) = repo.merge3_trees(Some(b), o, t, ".copy", false)?;
+    let (id2, _) = repo.merge3_trees(Some(b2), o2, t2, ".copy", false)?;
+    let repo = repo.to_indexed()?;
+    assert_eq!(read(&repo, id)?, want(&["d/a=B"]));
+    assert_eq!(dir_mode(&repo, id, "v/d")?, 0o700);
+    assert_eq!(read(&repo, id2)?, want(&["d=T", "d.copy/a=O", "k=K"]));
+    assert_eq!(dir_mode(&repo, id2, "v/d.copy")?, 0o700);
+    Ok(())
+}
+
+#[rstest]
+fn edit_paths_refuses_a_nul_in_a_name(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 5)
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let src = tree(&ids, &["d/a=A", "k=K"])?;
+    let repo = ids.to_indexed()?;
+    let k = repo.node_from_path(src, Path::new("v/k"))?;
+    assert!(repo.edit_tree_paths(src, &[e("v/a\0b", Some(k))]).is_err());
+    Ok(())
+}
+
+#[rstest]
+fn edit_paths_refuses_a_file_whose_blobs_dont_make_its_size(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (item 6: a four-byte file replaced by a node of size four with no content)
+    let ids = set_up_repo?.to_indexed_ids()?;
+    let src = tree(&ids, &["k=KKKK", "s=SS"])?;
+    let repo = ids.to_indexed()?;
+    let k = repo.node_from_path(src, Path::new("v/k"))?;
+    let s = repo.node_from_path(src, Path::new("v/s"))?;
+    let mut none = k.clone();
+    none.content = None;
+    let mut empty = k.clone();
+    empty.content = Some(Vec::new());
+    let mut short = k.clone();
+    short.content.clone_from(&s.content);
+    for bad in [none, empty, short] {
+        assert!(repo.edit_tree_paths(src, &[e("v/k", Some(bad))]).is_err());
+    }
+    assert!(repo.edit_tree_paths(src, &[e("v/k2", Some(k))]).is_ok(), "a consistent node");
+    Ok(())
+}
