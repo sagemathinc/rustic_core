@@ -62,7 +62,7 @@ pub struct Parent {
     last_vouch: Vouch,
 }
 
-/// Whether a file the backup reads is still exactly what a restore wrote:
+/// Whether a file (or symlink) the backup reads is still exactly what a restore wrote:
 /// called with the path of the file's directory (as the snapshot stores it,
 /// so under `as_path` when that is set), the file's node as read now (its
 /// name completes the path), and a parent node at that path; true lets that file match the
@@ -425,10 +425,11 @@ impl Parent {
                         && Self::vouches_for_content(false, false, p_node, node);
                 }
 
-                // (restored: by the cutoff time, or for this file and this parent node by the caller's per-file
-                //  answer; only a file, never a directory, is asked)
+                // (restored: by the cutoff time, or for this file or symlink and this parent node by the caller's
+                //  per-entry answer; a directory is never asked. A symlink's target is part of its node type, so
+                //  it is compared whatever the answer)
                 let restored = restored_by_time
-                    || (node.is_file()
+                    || ((node.is_file() || node.is_symlink())
                         && path.zip(restored_fn.as_ref()).is_some_and(|(path, f)| f(path, node, p_node)));
                 let ignore_ctime = ignore_ctime_opt || restored;
                 let ignore_inode = ignore_inode_opt || restored;
@@ -724,6 +725,45 @@ mod tests {
         local.meta.size = 4;
 
         let result = parent.is_parent(&local, OsStr::new("file"), Some(Path::new("dir")));
+
+        assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
+    }
+
+    /// A symlink restored from the parent (a new inode and ctime) is asked too, and matches when the answer is
+    /// true; a different target never matches, whatever the answer (the target is part of the node type).
+    #[rstest]
+    #[case::same_target("t", true)]
+    #[case::other_target("u", false)]
+    fn restored_symlinks_are_asked_and_targets_compared(#[case] target: &str, #[case] expected_match: bool) {
+        let link = |target: &str, inode: u64, ctime: i64| {
+            let meta = Metadata {
+                inode,
+                ctime: Some(Timestamp::from_second(ctime).unwrap()),
+                ..Metadata::default()
+            };
+            Node::new_node(OsStr::new("l"), NodeType::from_link(Path::new(target)), meta)
+        };
+        let mut parent = Parent {
+            tree_ids: Vec::new(),
+            trees: vec![ParentTree {
+                tree: Tree { nodes: vec![link("t", 1, 100)] },
+                idx: 0,
+                moved: false,
+            }],
+            stack: Vec::new(),
+            below_boundary: false,
+            ignore_ctime: false,
+            ignore_inode: false,
+            restored_before: None,
+            restored: Restored(None),
+            racy_since: None,
+            detect_moves: None,
+            dir_inodes: None,
+            last_vouch: Vouch::Nothing,
+        };
+        parent.set_restored(Some(std::sync::Arc::new(|_: &Path, _: &Node, _: &Node| true)));
+
+        let result = parent.is_parent(&link(target, 2, 200), OsStr::new("l"), Some(Path::new("dir")));
 
         assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
     }
