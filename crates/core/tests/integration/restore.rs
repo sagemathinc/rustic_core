@@ -401,6 +401,9 @@ fn restore_recording_reports_each_file_and_leaves_matching_metadata_alone(
     let restore_dir = tempdir()?;
     let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
     let opts = RestoreOptions::default().no_ownership(true);
+    // (whether a verified file's pre-read stat must be its stat after the restore: not when the restore set metadata
+    //  on it after the read, which moves its ctime)
+    let same_stat = std::cell::Cell::new(true);
     let restore = |trust_all: bool| -> Result<BTreeMap<PathBuf, FileTouch>> {
         let ls = repo.ls(&node, &LsOptions::default())?;
         let plan =
@@ -413,10 +416,17 @@ fn restore_recording_reports_each_file_and_leaves_matching_metadata_alone(
             if let FileTouch::Verified(pre) = touch {
                 let now =
                     FileStat::of(&fs::symlink_metadata(restore_dir.path().join(path)).unwrap());
-                assert_eq!(
-                    pre, now,
-                    "a verified file's pre-read stat isn't its stat after the restore"
-                );
+                if same_stat.get() {
+                    assert_eq!(
+                        pre, now,
+                        "a verified file's pre-read stat isn't its stat after the restore"
+                    );
+                } else {
+                    assert_eq!(
+                        (pre.ino, pre.size, pre.mtime_ns),
+                        (now.ino, now.size, now.mtime_ns)
+                    );
+                }
                 touch = FileTouch::Verified(FileStat {
                     ino: 0,
                     ctime_ns: 0,
@@ -486,6 +496,44 @@ fn restore_recording_reports_each_file_and_leaves_matching_metadata_alone(
         }))
     );
     assert_eq!(ctimes(&["a", "b", "d/c"])?, all);
+
+    // an extended attribute the node doesn't have (removed since, at the source) means the metadata doesn't match:
+    // it is removed again, even from a verified file, and one the node does have, with its value, still matches
+    if xattr::set(target.join("b"), "user.sbcloud.test", b"draft").is_ok() {
+        same_stat.set(false);
+        assert_eq!(
+            restore(false)?,
+            want(FileTouch::Verified(FileStat {
+                ino: 0,
+                ctime_ns: 0,
+                mtime_ns: 0,
+                size: 0
+            }))
+        );
+        assert!(
+            xattr::get(target.join("b"), "user.sbcloud.test")?.is_none(),
+            "an extended attribute the node lacks survived a restore of a verified file"
+        );
+        same_stat.set(true);
+        let unchanged = ctimes(&["a", "b", "d/c"])?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            restore(false)?,
+            want(FileTouch::Verified(FileStat {
+                ino: 0,
+                ctime_ns: 0,
+                mtime_ns: 0,
+                size: 0
+            }))
+        );
+        assert_eq!(
+            ctimes(&["a", "b", "d/c"])?,
+            unchanged,
+            "matching metadata was set again"
+        );
+    } else {
+        eprintln!("(user extended attributes unsupported here: the xattr case is skipped)");
+    }
 
     // a file with other bytes (same size) is written
     fs::write(

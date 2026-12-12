@@ -464,9 +464,9 @@ impl LocalDestination {
     }
 
     #[cfg(not(windows))]
-    /// Whether the regular file `item` (relative to the base path) already has `node`'s permissions and mtime, and
-    /// (with `uid_gid`) its numeric owner, so that setting its metadata would change nothing but its ctime. Extended
-    /// attributes aren't compared: a node with any is never reported as matching.
+    /// Whether the regular file `item` (relative to the base path) already has `node`'s permissions, mtime and
+    /// extended attributes (the same names with the same values, none missing and none extra), and (with `uid_gid`)
+    /// its numeric owner, so that setting its metadata would change nothing but its ctime.
     pub(crate) fn file_metadata_matches(
         &self,
         item: impl AsRef<Path>,
@@ -474,12 +474,15 @@ impl LocalDestination {
         uid_gid: bool,
     ) -> bool {
         use std::os::unix::fs::MetadataExt;
-        if !node.is_file() || !node.meta.extended_attributes.is_empty() {
+        if !node.is_file() {
             return false;
         }
         let Ok(filename) = self.path(item) else {
             return false;
         };
+        if !Self::xattrs_match(&filename, &node.meta.extended_attributes) {
+            return false;
+        }
         let Ok(md) = fs::symlink_metadata(filename) else {
             return false;
         };
@@ -497,6 +500,40 @@ impl LocalDestination {
             || (node.meta.uid.is_none_or(|u| u == md.uid())
                 && node.meta.gid.is_none_or(|g| g == md.gid()));
         md.is_file() && mode_ok && mtime_ok && owner_ok
+    }
+
+    #[cfg(not(any(windows, target_os = "openbsd")))]
+    /// Whether `filename`'s extended attributes are exactly `want` (what [`Self::set_extended_attributes`] would leave:
+    /// a missing value is an empty one). Unreadable ones never match.
+    fn xattrs_match(filename: &Path, want: &[ExtendedAttribute]) -> bool {
+        let Ok(names) = xattr::list(filename) else {
+            return false;
+        };
+        let mut have = Vec::new();
+        for name in names {
+            let Ok(value) = xattr::get(filename, &name) else {
+                return false;
+            };
+            have.push((
+                name.to_string_lossy().into_owned(),
+                value.unwrap_or_default(),
+            ));
+        }
+        let mut want: Vec<_> = want
+            .iter()
+            .map(|ExtendedAttribute { name, value }| {
+                (name.clone(), value.clone().unwrap_or_default())
+            })
+            .collect();
+        have.sort();
+        want.sort();
+        have == want
+    }
+
+    #[cfg(target_os = "openbsd")]
+    /// Extended attributes aren't restored here: only a node without any matches.
+    fn xattrs_match(_filename: &Path, want: &[ExtendedAttribute]) -> bool {
+        want.is_empty()
     }
 
     #[cfg(not(windows))]
