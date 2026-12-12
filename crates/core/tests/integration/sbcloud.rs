@@ -1380,6 +1380,20 @@ fn index_levels_open_from_exact_ids_and_answer_tree_questions_alike() -> Result<
     let idsonly = open()?.to_indexed_ids_from_ids(&ids).context("ids")?;
     assert_eq!(paths(idsonly.diff_trees(Some(a), b)?), want);
 
+    // (the ids level knows the data blobs already stored: backing up the same bytes again adds none, so a push
+    //  doesn't upload them again; an ids open that kept only trees would add all three)
+    let dir = tempdir()?;
+    write(dir.path(), &["x=1", "d/y=2", "d/z=3"])?;
+    let snap = idsonly.backup(
+        &BackupOptions::default()
+            .as_path(PathBuf::from("v"))
+            .parent_opts(ParentOptions::default().force(true)),
+        &PathList::from_iter([dir.path().to_path_buf()]),
+        SnapshotFile::default(),
+    )?;
+    let summary = snap.summary.context("a backup has a summary")?;
+    assert_eq!(summary.data_blobs, 0, "the ids level re-added known data");
+    assert_eq!(summary.data_added_files, 0);
     // (the ids level can back up: the same files again give a tree with the same contents)
     let again = tree(&idsonly, &["x=1", "d/y=2", "d/z=3"]).context("backup at the ids level")?;
     // (a repository's index doesn't take in what its own backup wrote: reopen to see the new tree)
