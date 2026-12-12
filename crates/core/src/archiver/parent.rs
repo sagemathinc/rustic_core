@@ -63,8 +63,9 @@ pub struct Parent {
 }
 
 /// Whether a file the backup reads is still exactly what a restore wrote:
-/// called with the file's path (as the backup source names it), its node as
-/// read now, and a parent node at that path; true lets that file match the
+/// called with the path of the file's directory (as the snapshot stores it,
+/// so under `as_path` when that is set), the file's node as read now (its
+/// name completes the path), and a parent node at that path; true lets that file match the
 /// parent node without comparing ctime and inode (new on a restored file).
 /// The caller answers per file, from its own record of what the restore
 /// wrote (for example the inode, ctime, size and mtime it saw after the
@@ -691,10 +692,10 @@ mod tests {
 
     /// A file restored from the parent (a new inode and ctime) matches it only
     /// when the per-file answer says the restore wrote it; the answer is asked
-    /// with the file's path, and for that path only.
+    /// with the file's directory, and decides for that directory only.
     #[rstest]
-    #[case::answered_true("file", true)]
-    #[case::other_path("other", false)]
+    #[case::answered_true("dir", true)]
+    #[case::other_dir("other", false)]
     fn restored_is_decided_per_file(#[case] restored_path: &'static str, #[case] expected_match: bool) {
         let mut p_node = file_with(0, 1, Some(100));
         p_node.meta.size = 4;
@@ -722,7 +723,7 @@ mod tests {
         let mut local = file_with(0, 2, Some(200));
         local.meta.size = 4;
 
-        let result = parent.is_parent(&local, OsStr::new("file"), Some(Path::new("file")));
+        let result = parent.is_parent(&local, OsStr::new("file"), Some(Path::new("dir")));
 
         assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
     }
