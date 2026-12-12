@@ -9,7 +9,7 @@ use rstest::rstest;
 use tempfile::tempdir;
 
 use rustic_core::{
-    BackupOptions, FileTouch, LocalDestination, LsOptions, RestoreOptions, SparseRestore,
+    BackupOptions, FileStat, FileTouch, LocalDestination, LsOptions, RestoreOptions, SparseRestore,
     repofile::SnapshotFile,
 };
 
@@ -408,7 +408,22 @@ fn restore_recording_reports_each_file_and_leaves_matching_metadata_alone(
                 trust_all
             })?;
         let mut seen = BTreeMap::new();
-        repo.restore_recording(plan, &opts, ls, &dest, &mut |path, node, touch| {
+        repo.restore_recording(plan, &opts, ls, &dest, &mut |path, node, mut touch| {
+            // (a verified file's stat from before its read is its stat now: nothing wrote to it; then compared as a kind)
+            if let FileTouch::Verified(pre) = touch {
+                let now =
+                    FileStat::of(&fs::symlink_metadata(restore_dir.path().join(path)).unwrap());
+                assert_eq!(
+                    pre, now,
+                    "a verified file's pre-read stat isn't its stat after the restore"
+                );
+                touch = FileTouch::Verified(FileStat {
+                    ino: 0,
+                    ctime_ns: 0,
+                    mtime_ns: 0,
+                    size: 0,
+                });
+            }
             assert!(node.is_file());
             assert!(
                 seen.insert(path.to_path_buf(), touch).is_none(),
@@ -461,14 +476,33 @@ fn restore_recording_reports_each_file_and_leaves_matching_metadata_alone(
     // their ctime: nothing was written to them
     let all = ctimes(&["a", "b", "d/c"])?;
     std::thread::sleep(std::time::Duration::from_millis(20));
-    assert_eq!(restore(false)?, want(FileTouch::Verified));
+    assert_eq!(
+        restore(false)?,
+        want(FileTouch::Verified(FileStat {
+            ino: 0,
+            ctime_ns: 0,
+            mtime_ns: 0,
+            size: 0
+        }))
+    );
     assert_eq!(ctimes(&["a", "b", "d/c"])?, all);
 
     // a file with other bytes (same size) is written
-    fs::write(target.join("a"), "X".repeat(fs::metadata(target.join("a"))?.len() as usize))?;
+    fs::write(
+        target.join("a"),
+        "X".repeat(fs::metadata(target.join("a"))?.len() as usize),
+    )?;
     let got = restore(false)?;
     assert_eq!(got[&PathBuf::from("test/a")], FileTouch::Written);
-    assert_eq!(got[&PathBuf::from("test/b")], FileTouch::Verified);
+    assert_eq!(
+        got[&PathBuf::from("test/b")],
+        FileTouch::Verified(FileStat {
+            ino: 0,
+            ctime_ns: 0,
+            mtime_ns: 0,
+            size: 0
+        })
+    );
     Ok(())
 }
 

@@ -69,14 +69,66 @@ pub struct RestoreOptions {
     pub sparse: Option<SparseRestore>,
 }
 
+/// A file's stat as the restore saw it just before reading it to verify it (see [`FileTouch::Verified`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStat {
+    /// Inode number (0 where the platform has none).
+    pub ino: u64,
+    /// Status-change time, ns since the epoch (0 where the platform has none).
+    pub ctime_ns: i64,
+    /// Modification time, ns since the epoch.
+    pub mtime_ns: i64,
+    /// Length in bytes.
+    pub size: u64,
+}
+
+impl FileStat {
+    /// The stat of `meta`.
+    #[must_use]
+    pub fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                ino: meta.ino(),
+                ctime_ns: meta
+                    .ctime()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(meta.ctime_nsec()),
+                mtime_ns: meta
+                    .mtime()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(meta.mtime_nsec()),
+                size: meta.len(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_nanos()).ok())
+                .unwrap_or(0);
+            Self {
+                ino: 0,
+                ctime_ns: 0,
+                mtime_ns,
+                size: meta.len(),
+            }
+        }
+    }
+}
+
 /// What a restore did with one regular file (see [`OnFileFn`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileTouch {
     /// Trusted on size and mtime (not read), and its metadata already matched: not touched.
     Untouched,
     /// Read and found equal to its node (every blob matched): no content written, and its metadata set only if it
-    /// didn't already match.
-    Verified,
+    /// didn't already match. With the file's stat taken from the open file just before that read: if the file's stat
+    /// is still this one later, nothing changed it after the read began (a write moves ctime, whatever the clocks).
+    Verified(FileStat),
     /// Written (in whole or in part), or made as a hardlink.
     Written,
 }
@@ -175,7 +227,11 @@ pub(crate) fn restore_repository<S: IndexedTree>(
     )?;
 
     let p = repo.progress_spinner("setting metadata...");
-    let read: BTreeMap<&PathBuf, bool> = file_infos.names.iter().zip(file_infos.verified.iter().copied()).collect();
+    let read: BTreeMap<&PathBuf, Option<FileStat>> = file_infos
+        .names
+        .iter()
+        .zip(file_infos.verified.iter().copied())
+        .collect();
     restore_metadata(
         node_streamer,
         &file_infos.hardlink_candidates,
@@ -468,7 +524,7 @@ fn restore_metadata(
     hardlink_candidates: &BTreeMap<HardlinkKey, PathBuf>,
     opts: RestoreOptions,
     dest: &LocalDestination,
-    mut recording: Option<(&BTreeMap<&PathBuf, bool>, &mut OnFileFn<'_>)>,
+    mut recording: Option<(&BTreeMap<&PathBuf, Option<FileStat>>, &mut OnFileFn<'_>)>,
 ) -> RusticResult<()> {
     let mut dir_stack = Vec::new();
     while let Some((path, node)) = node_streamer.next().transpose()? {
@@ -513,8 +569,8 @@ fn restore_metadata(
                 // (a hardlink the restore made, or a file it wrote, is Written; one it read and found equal is
                 //  Verified, and like an untouched one keeps its metadata (and so its ctime) when that already matches)
                 let touch = match (linked, read.get(&path)) {
-                    (true, _) | (false, Some(false)) => FileTouch::Written,
-                    (false, Some(true)) => FileTouch::Verified,
+                    (true, _) | (false, Some(None)) => FileTouch::Written,
+                    (false, Some(Some(stat))) => FileTouch::Verified(*stat),
                     (false, None) => FileTouch::Untouched,
                 };
                 let uid_gid = !opts.no_ownership && opts.numeric_id;
@@ -836,8 +892,9 @@ pub struct RestorePlan {
     names: Filenames,
     /// The length of the files to restore
     file_lengths: Vec<u64>,
-    /// Per entry of `names`: whether that file was read and found equal to its node (verified, nothing to write)
-    verified: Vec<bool>,
+    /// Per entry of `names`: if that file was read and found equal to its node (verified, nothing to write), its stat
+    /// from just before the read
+    verified: Vec<Option<FileStat>>,
     /// The restore information
     r: RestoreInfo,
     /// candidates for hardlinks
@@ -951,9 +1008,15 @@ impl RestorePlan {
                 }
             }
 
+        // (the open file's stat before any byte of it is read: reported with a verified file, so the caller can tell
+        //  whether anything changed it after the read began)
+        let pre_stat = open_file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| FileStat::of(&m));
         let file_idx = self.names.len();
         self.names.push(name);
-        self.verified.push(false);
+        self.verified.push(None);
         let mut open_file = open_file
             .take()
             .map(crate::backend::source_reader::SourceReader::<std::fs::File>::file)
@@ -997,8 +1060,11 @@ impl RestorePlan {
 
         self.file_lengths.push(file_pos);
 
-        if !has_unmatched && open_file.is_some() {
-            self.verified[file_idx] = true;
+        if !has_unmatched
+            && open_file.is_some()
+            && let Some(stat) = pre_stat
+        {
+            self.verified[file_idx] = Some(stat);
             Ok(AddFileResult::Verified)
         } else {
             Ok(AddFileResult::Modify)
