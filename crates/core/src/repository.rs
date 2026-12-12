@@ -1147,15 +1147,76 @@ impl<S: Open> Repository<S> {
         self,
         ids: &[String],
     ) -> RusticResult<Repository<IndexedFullStatus>> {
-        let ids = ids
-            .iter()
-            .map(|s| {
-                s.parse::<crate::Id>()
-                    .map(crate::repofile::indexfile::IndexId::from)
-            })
-            .collect::<RusticResult<Vec<_>>>()?;
+        let ids = parse_index_ids(ids)?;
         let index = GlobalIndex::from_ids(self.dbe(), ids, &self.progress_counter(""))?;
         Ok(self.into_indexed_with_index(index))
+    }
+
+    /// `sb cloud`: like [`Repository::to_indexed_from_ids`], but keeping only tree blobs and the ids of data blobs
+    /// (the `IndexedIds` state: enough to back up, not to read file contents). Same trust in `ids`.
+    ///
+    /// # Errors
+    ///
+    /// * If an id is malformed, or an index file that isn't cached can't be read.
+    pub fn to_indexed_ids_from_ids(
+        self,
+        ids: &[String],
+    ) -> RusticResult<Repository<IndexedIdsStatus>> {
+        let ids = parse_index_ids(ids)?;
+        let index = GlobalIndex::from_ids_with(
+            self.dbe(),
+            ids,
+            IndexType::DataIds,
+            &self.progress_counter(""),
+        )?;
+        Ok(self.into_indexed_ids_with_index(index))
+    }
+
+    /// `sb cloud`: like [`Repository::to_indexed_from_ids`], but keeping only tree blobs (the `IndexedTree` state:
+    /// enough to list, diff and edit trees, not to back up or read file contents). Same trust in `ids`.
+    ///
+    /// # Errors
+    ///
+    /// * If an id is malformed, or an index file that isn't cached can't be read.
+    pub fn to_indexed_trees_from_ids(
+        self,
+        ids: &[String],
+    ) -> RusticResult<Repository<IndexedTreesStatus>> {
+        let ids = parse_index_ids(ids)?;
+        let index = GlobalIndex::from_ids_with(
+            self.dbe(),
+            ids,
+            IndexType::OnlyTrees,
+            &self.progress_counter(""),
+        )?;
+        Ok(self.into_indexed_trees_with_index(index))
+    }
+
+    /// Turn the repository into the `IndexedTree` state: only tree blobs are kept in memory (`sb cloud`).
+    ///
+    /// # Errors
+    ///
+    /// * If the index could not be read.
+    pub fn to_indexed_trees(self) -> RusticResult<Repository<IndexedTreesStatus>> {
+        let index = GlobalIndex::only_trees(self.dbe(), &self.progress_counter(""))?;
+        Ok(self.into_indexed_trees_with_index(index))
+    }
+
+    // helper function to deduplicate code
+    fn into_indexed_trees_with_index(self, index: GlobalIndex) -> Repository<IndexedTreesStatus> {
+        let status = IndexedTreesStatus {
+            open: self.status.into_open_status(),
+            index,
+        };
+        Repository {
+            name: self.name,
+            be: self.be,
+            be_hot: self.be_hot,
+            be_cold: self.be_cold,
+            opts: self.opts,
+            pb: self.pb,
+            status,
+        }
     }
 
     /// `sb cloud`: the ids (hex) of the index files in the repository now (one listing of `index/`).
@@ -2084,4 +2145,14 @@ impl<S: IndexedFull> Repository<S> {
     ) -> RusticResult<Vec<SnapshotFile>> {
         rewrite_snapshots_and_trees(self, snapshots, opts, tree_opts)
     }
+}
+
+/// Index file ids from hex (`sb cloud`'s HEAD records them).
+fn parse_index_ids(ids: &[String]) -> RusticResult<Vec<crate::repofile::indexfile::IndexId>> {
+    ids.iter()
+        .map(|s| {
+            s.parse::<crate::Id>()
+                .map(crate::repofile::indexfile::IndexId::from)
+        })
+        .collect()
 }
