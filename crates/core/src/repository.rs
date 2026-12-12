@@ -754,6 +754,45 @@ impl<S: Open> Repository<S> {
         MasterKey::from_key(*self.status.open_status().dbe.key())
     }
 
+    /// `sb cloud`: seal `data` as a repository file is sealed (zstd-compressed if the repository compresses, then
+    /// encrypted and authenticated with the repository's key), for an object kept beside the repository (its chunk
+    /// locator). Restic tools ignore such objects; [`Repository::open_extension`] reads them.
+    ///
+    /// # Errors
+    ///
+    /// * If compressing or encrypting fails.
+    pub fn seal_extension(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
+        self.dbe().encrypt_file(data)
+    }
+
+    /// `sb cloud`: a keyed hash of `data` for naming an extension object, so names reveal nothing about what they
+    /// index: HMAC-SHA256 under a subkey derived from the repository's master key and `context` (a blob id is the
+    /// SHA-256 of its plaintext, and a one-chunk file's is its whole content's hash: a name made from it would expose
+    /// that hash to the storage provider).
+    pub fn extension_mac(&self, context: &str, data: &[u8]) -> [u8; 32] {
+        let (mut ikm, k, r) = (*self.status.open_status().dbe.key()).to_keys();
+        ikm.extend_from_slice(&k);
+        ikm.extend_from_slice(&r);
+        let sub = hmac_sha256(
+            &ikm,
+            &[
+                b"sb cloud extension key v1\0".as_slice(),
+                context.as_bytes(),
+            ]
+            .concat(),
+        );
+        hmac_sha256(&sub, data)
+    }
+
+    /// `sb cloud`: open what [`Repository::seal_extension`] sealed: its MAC verified, then decompressed.
+    ///
+    /// # Errors
+    ///
+    /// * If the MAC doesn't verify (another key, or damaged bytes), or the contents aren't a repository file's.
+    pub fn open_extension(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
+        self.dbe().decrypt_file(data)
+    }
+
     /// Init only the hot repository, i.e. save the [`ConfigFile`] only to the hot part of a repository
     ///
     /// # Errors
@@ -2024,4 +2063,25 @@ impl<S: IndexedFull> Repository<S> {
     ) -> RusticResult<Vec<SnapshotFile>> {
         rewrite_snapshots_and_trees(self, snapshots, opts, tree_opts)
     }
+}
+
+/// HMAC-SHA256 (RFC 2104).
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let pad = |b: u8| k.iter().map(|x| x ^ b).collect::<Vec<u8>>();
+    let inner = Sha256::new()
+        .chain_update(pad(0x36))
+        .chain_update(msg)
+        .finalize();
+    Sha256::new()
+        .chain_update(pad(0x5c))
+        .chain_update(inner)
+        .finalize()
+        .into()
 }
