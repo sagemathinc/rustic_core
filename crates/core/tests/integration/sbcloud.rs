@@ -1335,22 +1335,25 @@ fn merge_property_directory_modes_with_child_changes(set_up_repo: Result<RepoOpe
 }
 
 #[rstest]
-fn extension_objects_seal_and_open_with_the_repository_key_only(
+fn extension_objects_seal_and_open_with_their_own_key_only(
     set_up_repo: Result<RepoOpen>,
 ) -> Result<()> {
     let repo = set_up_repo?;
     let plain = br#"{"v":1,"packs":[],"blobs":[]}"#.repeat(50);
-    let sealed = repo.seal_extension(&plain)?;
+    let sealed = repo.seal_extension("locator", &plain)?;
     assert_ne!(&sealed[..], &plain[..]);
-    assert_eq!(repo.open_extension(&sealed)?, plain);
+    assert_eq!(repo.open_extension("locator", &sealed, 1 << 20)?, plain);
     // (a flipped byte fails the MAC: an error, never other bytes)
     let mut bad = sealed.clone();
     let mid = bad.len() / 2;
     bad[mid] ^= 1;
-    assert!(repo.open_extension(&bad).is_err());
-    // (another repository's key can't open it)
+    assert!(repo.open_extension("locator", &bad, 1 << 20).is_err());
+    // (another context, or another repository's key, can't open it)
+    assert!(repo.open_extension("other", &sealed, 1 << 20).is_err());
     let other = super::set_up_repo()?;
-    assert!(other.open_extension(&sealed).is_err());
+    assert!(other.open_extension("locator", &sealed, 1 << 20).is_err());
+    // (a bound smaller than its contents is an error, not an allocation)
+    assert!(repo.open_extension("locator", &sealed, 10).is_err());
     Ok(())
 }
 

@@ -754,15 +754,24 @@ impl<S: Open> Repository<S> {
         MasterKey::from_key(*self.status.open_status().dbe.key())
     }
 
-    /// `sb cloud`: seal `data` as a repository file is sealed (zstd-compressed if the repository compresses, then
-    /// encrypted and authenticated with the repository's key), for an object kept beside the repository (its chunk
-    /// locator). Restic tools ignore such objects; [`Repository::open_extension`] reads them.
+    /// `sb cloud`: seal `data` for an object kept beside the repository (its chunk locator), as a repository file is
+    /// sealed (zstd, then encrypted and authenticated), but under keys derived from the master key and `context`, so
+    /// an extension object can never pass as a repository file (the config, which isn't content-addressed) or as
+    /// another context's object: every cross-type swap fails the MAC. [`Repository::open_extension`] reads it.
     ///
     /// # Errors
     ///
     /// * If compressing or encrypting fails.
-    pub fn seal_extension(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
-        self.dbe().encrypt_file(data)
+    pub fn seal_extension(&self, context: &str, data: &[u8]) -> RusticResult<Vec<u8>> {
+        let mut out = vec![2_u8];
+        zstd::stream::copy_encode(data, &mut out, 3).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::Internal,
+                "Compressing an extension object failed.",
+                err,
+            )
+        })?;
+        crate::crypto::CryptoKey::encrypt_data(&self.extension_key(context), &out)
     }
 
     /// `sb cloud`: a keyed hash of `data` for naming an extension object, so names reveal nothing about what they
@@ -770,9 +779,7 @@ impl<S: Open> Repository<S> {
     /// SHA-256 of its plaintext, and a one-chunk file's is its whole content's hash: a name made from it would expose
     /// that hash to the storage provider).
     pub fn extension_mac(&self, context: &str, data: &[u8]) -> [u8; 32] {
-        let (mut ikm, k, r) = (*self.status.open_status().dbe.key()).to_keys();
-        ikm.extend_from_slice(&k);
-        ikm.extend_from_slice(&r);
+        let ikm = self.master_bytes();
         let sub = hmac_sha256(
             &ikm,
             &[
@@ -784,13 +791,66 @@ impl<S: Open> Repository<S> {
         hmac_sha256(&sub, data)
     }
 
-    /// `sb cloud`: open what [`Repository::seal_extension`] sealed: its MAC verified, then decompressed.
+    /// `sb cloud`: open what [`Repository::seal_extension`] sealed with the same `context`: its MAC verified, then
+    /// decompressed to at most `max` bytes (a bound before allocating: a hostile object can't exhaust memory).
     ///
     /// # Errors
     ///
-    /// * If the MAC doesn't verify (another key, or damaged bytes), or the contents aren't a repository file's.
-    pub fn open_extension(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
-        self.dbe().decrypt_file(data)
+    /// * If the MAC doesn't verify (another key or context, or damaged bytes), the format isn't an extension
+    ///   object's, or it decompresses to more than `max` bytes.
+    pub fn open_extension(&self, context: &str, data: &[u8], max: usize) -> RusticResult<Vec<u8>> {
+        let plain = crate::crypto::CryptoKey::decrypt_data(&self.extension_key(context), data)?;
+        let Some((2, z)) = plain.split_first() else {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "Not an extension object.",
+            ));
+        };
+        let dec = zstd::stream::read::Decoder::new(z).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::Internal,
+                "Decompressing an extension object failed.",
+                err,
+            )
+        })?;
+        let mut out = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(dec, max as u64 + 1), &mut out)
+            .map_err(|err| {
+                RusticError::with_source(
+                    ErrorKind::Internal,
+                    "Decompressing an extension object failed.",
+                    err,
+                )
+            })?;
+        if out.len() > max {
+            return Err(RusticError::new(
+                ErrorKind::Unsupported,
+                "An extension object larger than its bound.",
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The sealing key for extension objects of `context`: 64 bytes derived from the master key (HMAC-SHA256, two
+    /// blocks), split as restic's key is (AES-256, then the MAC's k and r).
+    fn extension_key(&self, context: &str) -> Key {
+        let ikm = self.master_bytes();
+        let label = [
+            b"sb cloud extension seal v1\0".as_slice(),
+            context.as_bytes(),
+        ]
+        .concat();
+        let a = hmac_sha256(&ikm, &[label.as_slice(), &[1]].concat());
+        let b = hmac_sha256(&ikm, &[label.as_slice(), &[2]].concat());
+        Key::from_keys(&a, &b[..16], &b[16..])
+    }
+
+    /// The master key's bytes (AES-256 key, then the MAC's k and r), the input of every derived extension key.
+    fn master_bytes(&self) -> Vec<u8> {
+        let (mut ikm, k, r) = (*self.status.open_status().dbe.key()).to_keys();
+        ikm.extend_from_slice(&k);
+        ikm.extend_from_slice(&r);
+        ikm
     }
 
     /// Init only the hot repository, i.e. save the [`ConfigFile`] only to the hot part of a repository
