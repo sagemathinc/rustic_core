@@ -69,11 +69,22 @@ pub struct RestoreOptions {
     pub sparse: Option<SparseRestore>,
 }
 
+/// What a restore did with one regular file (see [`OnFileFn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTouch {
+    /// Trusted on size and mtime (not read), and its metadata already matched: not touched.
+    Untouched,
+    /// Read and found equal to its node (every blob matched): no content written, and its metadata set only if it
+    /// didn't already match.
+    Verified,
+    /// Written (in whole or in part), or made as a hardlink.
+    Written,
+}
+
 /// Called by [`crate::Repository::restore_recording`] once per regular file, after its metadata is settled.
 ///
-/// Called with its path relative to the destination, its node, and whether the restore read or wrote it (false:
-/// trusted on size and mtime, and its metadata already matched, so it wasn't touched).
-pub type OnFileFn<'a> = dyn FnMut(&std::path::Path, &Node, bool) + 'a;
+/// Called with its path relative to the destination, its node, and what the restore did with it ([`FileTouch`]).
+pub type OnFileFn<'a> = dyn FnMut(&std::path::Path, &Node, FileTouch) + 'a;
 
 /// Decides whether an existing file whose size and mtime match its node is trusted (not read).
 ///
@@ -164,7 +175,7 @@ pub(crate) fn restore_repository<S: IndexedTree>(
     )?;
 
     let p = repo.progress_spinner("setting metadata...");
-    let read: std::collections::BTreeSet<&PathBuf> = file_infos.names.iter().collect();
+    let read: BTreeMap<&PathBuf, bool> = file_infos.names.iter().zip(file_infos.verified.iter().copied()).collect();
     restore_metadata(
         node_streamer,
         &file_infos.hardlink_candidates,
@@ -457,7 +468,7 @@ fn restore_metadata(
     hardlink_candidates: &BTreeMap<HardlinkKey, PathBuf>,
     opts: RestoreOptions,
     dest: &LocalDestination,
-    mut recording: Option<(&std::collections::BTreeSet<&PathBuf>, &mut OnFileFn<'_>)>,
+    mut recording: Option<(&BTreeMap<&PathBuf, bool>, &mut OnFileFn<'_>)>,
 ) -> RusticResult<()> {
     let mut dir_stack = Vec::new();
     while let Some((path, node)) = node_streamer.next().transpose()? {
@@ -499,17 +510,22 @@ fn restore_metadata(
             }
             NodeType::File if recording.is_some() => {
                 let (read, on_file) = recording.as_mut().unwrap();
-                // (a file the restore read or wrote, or a hardlink it made, counts as read)
-                let was_read = linked || read.contains(&path);
+                // (a hardlink the restore made, or a file it wrote, is Written; one it read and found equal is
+                //  Verified, and like an untouched one keeps its metadata (and so its ctime) when that already matches)
+                let touch = match (linked, read.get(&path)) {
+                    (true, _) | (false, Some(false)) => FileTouch::Written,
+                    (false, Some(true)) => FileTouch::Verified,
+                    (false, None) => FileTouch::Untouched,
+                };
                 let uid_gid = !opts.no_ownership && opts.numeric_id;
                 let owner_irrelevant = opts.no_ownership || opts.numeric_id;
-                if was_read
+                if touch == FileTouch::Written
                     || !owner_irrelevant
                     || !dest.file_metadata_matches(&path, &node, uid_gid)
                 {
                     set_metadata(dest, opts, &path, &node)?;
                 }
-                on_file(&path, &node, was_read);
+                on_file(&path, &node, touch);
             }
             _ => set_metadata(dest, opts, &path, &node)?,
         }
@@ -820,6 +836,8 @@ pub struct RestorePlan {
     names: Filenames,
     /// The length of the files to restore
     file_lengths: Vec<u64>,
+    /// Per entry of `names`: whether that file was read and found equal to its node (verified, nothing to write)
+    verified: Vec<bool>,
     /// The restore information
     r: RestoreInfo,
     /// candidates for hardlinks
@@ -935,6 +953,7 @@ impl RestorePlan {
 
         let file_idx = self.names.len();
         self.names.push(name);
+        self.verified.push(false);
         let mut open_file = open_file
             .take()
             .map(crate::backend::source_reader::SourceReader::<std::fs::File>::file)
@@ -979,6 +998,7 @@ impl RestorePlan {
         self.file_lengths.push(file_pos);
 
         if !has_unmatched && open_file.is_some() {
+            self.verified[file_idx] = true;
             Ok(AddFileResult::Verified)
         } else {
             Ok(AddFileResult::Modify)
