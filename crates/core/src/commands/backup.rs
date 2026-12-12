@@ -12,7 +12,7 @@ use serde_with::{DisplayFromStr, serde_as};
 
 use crate::{
     BackupAdmissionOptions, CommandInput, Excludes, ReadSource,
-    archiver::{Archiver, parent::Parent},
+    archiver::{Archiver, parent::{Parent, RestoredFn}},
     backend::{
         childstdout::ChildStdoutSource,
         dry_run::DryRunBackend,
@@ -379,12 +379,30 @@ pub struct BackupOptions {
 /// # Returns
 ///
 /// The snapshot pointing to the backup'ed data.
+/// [`archive_restored`] without a per-file restored answer.
 pub(crate) fn archive<S, R>(
+    repo: &Repository<R>,
+    opts: &BackupOptions,
+    src: &S,
+    snap: SnapshotFile,
+    backup_paths: &[PathBuf],
+) -> RusticResult<SnapshotFile>
+where
+    S: ReadSource + 'static,
+    <S as ReadSource>::Open: Send,
+    <S as ReadSource>::Iter: Send,
+    R: IndexedIds,
+{
+    archive_restored(repo, opts, src, snap, backup_paths, None)
+}
+
+pub(crate) fn archive_restored<S, R>(
     repo: &Repository<R>,
     opts: &BackupOptions,
     src: &S,
     mut snap: SnapshotFile,
     backup_paths: &[PathBuf],
+    restored: Option<RestoredFn>,
 ) -> RusticResult<SnapshotFile>
 where
     R: IndexedIds,
@@ -442,7 +460,8 @@ where
     snap.single_filesystem = opts.ignore_filter_opts.one_file_system && backup_paths.len() == 1;
 
     opts.parent_opts.validate()?;
-    let (parent_ids, parent) = opts.parent_opts.get_parent(repo, &snap);
+    let (parent_ids, mut parent) = opts.parent_opts.get_parent(repo, &snap);
+    parent.set_restored(restored);
     if parent_ids.is_empty() {
         info!("using no parent");
     } else {
@@ -499,6 +518,18 @@ pub(crate) fn backup<R: IndexedIds>(
     source: &PathList,
     snap: SnapshotFile,
 ) -> RusticResult<SnapshotFile> {
+    backup_restored(repo, opts, source, snap, None)
+}
+
+/// [`backup`], with `restored` deciding per file which files a restore wrote
+/// (see [`RestoredFn`]); a stdin source has no parent and ignores it.
+pub(crate) fn backup_restored<R: IndexedIds>(
+    repo: &Repository<R>,
+    opts: &BackupOptions,
+    source: &PathList,
+    snap: SnapshotFile,
+    restored: Option<RestoredFn>,
+) -> RusticResult<SnapshotFile> {
     let backup_stdin = PathList::from_string("-")?;
 
     let snap = if *source == backup_stdin {
@@ -524,7 +555,7 @@ pub(crate) fn backup<R: IndexedIds>(
             &opts.ignore_filter_opts,
             &backup_path,
         )?;
-        archive(repo, opts, &src, snap, &backup_path)?
+        archive_restored(repo, opts, &src, snap, &backup_path, restored)?
     };
 
     Ok(snap)

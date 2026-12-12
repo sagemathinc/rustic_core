@@ -1894,6 +1894,24 @@ impl<S: IndexedIds> Repository<S> {
         commands::backup::backup(self, opts, source, snap)
     }
 
+    /// [`Repository::backup`], with `restored` deciding per file which files
+    /// a restore wrote: such a file matches its parent node without ctime and
+    /// inode (see [`crate::RestoredFn`]). Unlike
+    /// [`crate::ParentOptions::restored_before`], no cutoff time is involved.
+    ///
+    /// # Errors
+    ///
+    /// As [`Repository::backup`].
+    pub fn backup_with_restored(
+        &self,
+        opts: &BackupOptions,
+        source: &PathList,
+        snap: SnapshotFile,
+        restored: crate::RestoredFn,
+    ) -> RusticResult<SnapshotFile> {
+        commands::backup::backup_restored(self, opts, source, snap, Some(restored))
+    }
+
     /// Run a backup of `source` using a `ReadSource`.
     ///
     /// You have to give a preflled [`SnapshotFile`] which is modified and saved.

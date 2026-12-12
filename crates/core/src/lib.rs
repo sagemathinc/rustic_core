@@ -133,6 +133,7 @@ pub use jiff;
 pub const REUSE_EXTENTS_SUPPORTED: bool = rustic_extents::SUPPORTED;
 
 // rustic_core Public API
+pub use crate::archiver::parent::RestoredFn;
 pub use crate::{
     backend::{
         ALL_FILE_TYPES, BytesList, FileType, ReadBackend, ReadSource, ReadSourceEntry,
