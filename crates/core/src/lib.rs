@@ -173,7 +173,7 @@ pub use crate::{
         repair::{index::RepairIndexOptions, snapshots::RepairSnapshotsOptions},
         repoinfo::{BlobInfo, IndexInfos, PackInfo, RepoFileInfo, RepoFileInfos},
         restore::{
-            FileDirStats, OnFileFn, RestoreOptions, RestorePlan, RestoreStats, SparseRestore,
+            FileDirStats, FileTouch, OnFileFn, RestoreOptions, RestorePlan, RestoreStats, SparseRestore,
             TrustFn,
         },
         rewrite::RewriteOptions,

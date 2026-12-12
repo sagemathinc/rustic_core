@@ -9,7 +9,7 @@ use rstest::rstest;
 use tempfile::tempdir;
 
 use rustic_core::{
-    BackupOptions, LocalDestination, LsOptions, RestoreOptions, SparseRestore,
+    BackupOptions, FileTouch, LocalDestination, LsOptions, RestoreOptions, SparseRestore,
     repofile::SnapshotFile,
 };
 
@@ -401,32 +401,32 @@ fn restore_recording_reports_each_file_and_leaves_matching_metadata_alone(
     let restore_dir = tempdir()?;
     let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
     let opts = RestoreOptions::default().no_ownership(true);
-    let restore = |trust_all: bool| -> Result<BTreeMap<PathBuf, bool>> {
+    let restore = |trust_all: bool| -> Result<BTreeMap<PathBuf, FileTouch>> {
         let ls = repo.ls(&node, &LsOptions::default())?;
         let plan =
             repo.prepare_restore_trusting(&opts, ls.clone(), &dest, false, &mut |_, _, _| {
                 trust_all
             })?;
         let mut seen = BTreeMap::new();
-        repo.restore_recording(plan, &opts, ls, &dest, &mut |path, node, read| {
+        repo.restore_recording(plan, &opts, ls, &dest, &mut |path, node, touch| {
             assert!(node.is_file());
             assert!(
-                seen.insert(path.to_path_buf(), read).is_none(),
+                seen.insert(path.to_path_buf(), touch).is_none(),
                 "reported twice"
             );
         })?;
         Ok(seen)
     };
-    let want = |read| {
+    let want = |touch: FileTouch| {
         BTreeMap::from([
-            (PathBuf::from("test/a"), read),
-            (PathBuf::from("test/b"), read),
-            (PathBuf::from("test/d/c"), read),
+            (PathBuf::from("test/a"), touch),
+            (PathBuf::from("test/b"), touch),
+            (PathBuf::from("test/d/c"), touch),
         ])
     };
 
     // a first restore writes every file
-    assert_eq!(restore(true)?, want(true));
+    assert_eq!(restore(true)?, want(FileTouch::Written));
     let target = restore_dir.path().join("test");
     let ctimes = |names: &[&str]| -> Result<Vec<(i64, i64)>> {
         names
@@ -438,8 +438,8 @@ fn restore_recording_reports_each_file_and_leaves_matching_metadata_alone(
     let before = ctimes(&["a", "b", "d/c"])?;
     std::thread::sleep(std::time::Duration::from_millis(20));
 
-    // trusted files whose metadata already matches: reported as not read, and their ctime is unchanged
-    assert_eq!(restore(true)?, want(false));
+    // trusted files whose metadata already matches: reported as untouched, and their ctime is unchanged
+    assert_eq!(restore(true)?, want(FileTouch::Untouched));
     assert_eq!(ctimes(&["a", "b", "d/c"])?, before);
 
     // a trusted file whose permissions differ gets them set (so its ctime moves); the others don't
@@ -449,7 +449,7 @@ fn restore_recording_reports_each_file_and_leaves_matching_metadata_alone(
     )?;
     let b_before = ctimes(&["b"])?;
     std::thread::sleep(std::time::Duration::from_millis(20));
-    assert_eq!(restore(true)?, want(false));
+    assert_eq!(restore(true)?, want(FileTouch::Untouched));
     assert_ne!(ctimes(&["b"])?, b_before);
     assert_eq!(ctimes(&["a"])?, before[..1]);
     assert_eq!(
@@ -457,8 +457,18 @@ fn restore_recording_reports_each_file_and_leaves_matching_metadata_alone(
         fs::metadata(source.path().join("b"))?.mode() & 0o777
     );
 
-    // files the restore had to read are reported as read
-    assert_eq!(restore(false)?, want(true));
+    // files the restore had to read and found equal are reported as verified, and (their metadata matching) keep
+    // their ctime: nothing was written to them
+    let all = ctimes(&["a", "b", "d/c"])?;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(restore(false)?, want(FileTouch::Verified));
+    assert_eq!(ctimes(&["a", "b", "d/c"])?, all);
+
+    // a file with other bytes (same size) is written
+    fs::write(target.join("a"), "X".repeat(fs::metadata(target.join("a"))?.len() as usize))?;
+    let got = restore(false)?;
+    assert_eq!(got[&PathBuf::from("test/a")], FileTouch::Written);
+    assert_eq!(got[&PathBuf::from("test/b")], FileTouch::Verified);
     Ok(())
 }
 
