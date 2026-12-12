@@ -297,7 +297,21 @@ impl GlobalIndex {
         ids: Vec<crate::repofile::indexfile::IndexId>,
         p: &Progress,
     ) -> RusticResult<Self> {
-        let mut collector = IndexCollector::new(IndexType::Full);
+        Self::from_ids_with(be, ids, IndexType::Full, p)
+    }
+
+    /// Like [`GlobalIndex::from_ids`], keeping only tree blobs (`OnlyTrees`) or tree blobs and data ids (`DataIds`).
+    ///
+    /// # Errors
+    ///
+    /// * If an index file can't be read.
+    pub(crate) fn from_ids_with(
+        be: &impl DecryptReadBackend,
+        ids: Vec<crate::repofile::indexfile::IndexId>,
+        tpe: IndexType,
+        p: &Progress,
+    ) -> RusticResult<Self> {
+        let mut collector = IndexCollector::new(tpe);
         p.set_title("reading index...");
         for index in be.stream_list::<IndexFile>(ids, p)? {
             collector.extend(index?.1.packs);
@@ -318,6 +332,15 @@ impl GlobalIndex {
     /// * If the index could not be read
     pub fn only_full_trees(be: &impl DecryptReadBackend, p: &Progress) -> RusticResult<Self> {
         Self::new_from_collector(be, p, IndexCollector::new(IndexType::DataIds))
+    }
+
+    /// Create a new [`GlobalIndex`] with tree blobs only (no data blobs at all).
+    ///
+    /// # Errors
+    ///
+    /// * If the index could not be read
+    pub(crate) fn only_trees(be: &impl DecryptReadBackend, p: &Progress) -> RusticResult<Self> {
+        Self::new_from_collector(be, p, IndexCollector::new(IndexType::OnlyTrees))
     }
 
     /// Convert the `Arc<Index>` to an Index
