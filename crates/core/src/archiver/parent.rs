@@ -2,6 +2,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
+    path::Path,
 };
 
 use jiff::Timestamp;
@@ -45,6 +46,10 @@ pub struct Parent {
     /// this cutoff were written by the restore (see
     /// `ParentOptions::restored_before`).
     restored_before: Option<Timestamp>,
+    /// Files the restore wrote, decided per file (see [`RestoredFn`]): a file
+    /// for which this answers true matches its parent node without ctime and
+    /// inode. No cutoff time is involved.
+    restored: Restored,
     /// Find a moved directory's parent trees by its inode (see
     /// `ParentOptions::detect_moves`), with at most this many entries
     /// (directories indexed plus trees visited) in the directory index;
@@ -55,6 +60,25 @@ pub struct Parent {
     dir_inodes: Option<HashMap<u64, SmallVec<[TreeId; 1]>>>,
     /// What the last file processed was vouched for by its parent match.
     last_vouch: Vouch,
+}
+
+/// Whether a file the backup reads is still exactly what a restore wrote:
+/// called with the file's path (as the backup source names it), its node as
+/// read now, and a parent node at that path; true lets that file match the
+/// parent node without comparing ctime and inode (new on a restored file).
+/// The caller answers per file, from its own record of what the restore
+/// wrote (for example the inode, ctime, size and mtime it saw after the
+/// restore); a file it has no record for must get false.
+pub type RestoredFn = std::sync::Arc<dyn Fn(&Path, &Node, &Node) -> bool + Send + Sync>;
+
+/// The optional [`RestoredFn`], with a `Debug` that doesn't show the closure.
+#[derive(Clone, Default)]
+struct Restored(Option<RestoredFn>);
+
+impl std::fmt::Debug for Restored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Restored(per file)" } else { "Restored(none)" })
+    }
 }
 
 /// A parent tree of the current directory, with the position reached in it.
@@ -180,11 +204,17 @@ impl Parent {
             ignore_ctime,
             ignore_inode,
             restored_before,
+            restored: Restored(None),
             racy_since,
             detect_moves,
             dir_inodes: None,
             last_vouch: Vouch::Nothing,
         }
+    }
+
+    /// Decide restored files per file with `f` (see [`RestoredFn`]).
+    pub(crate) fn set_restored(&mut self, f: Option<RestoredFn>) {
+        self.restored = Restored(f);
     }
 
     /// Whether `node` was last changed by the restore it came from: its ctime
@@ -367,12 +397,12 @@ impl Parent {
     /// # Note
     ///
     /// TODO: This function does not check whether the given node is a directory.
-    fn is_parent(&mut self, node: &Node, name: &OsStr) -> ParentResult<&Node> {
+    fn is_parent(&mut self, node: &Node, name: &OsStr, path: Option<&Path>) -> ParentResult<&Node> {
         // use new variables as the mutable borrow is used later
-        let restored = self.restored_unchanged(node);
-        let ignore_ctime = self.ignore_ctime || restored;
-        let ignore_inode = self.ignore_inode || restored;
+        let restored_by_time = self.restored_unchanged(node);
+        let restored_fn = self.restored.0.clone();
         let racy_since = self.racy_since;
+        let (ignore_ctime_opt, ignore_inode_opt) = (self.ignore_ctime, self.ignore_inode);
 
         // a node on another filesystem than the backup root (see `set_dir`)
         if node.is_other_filesystem() {
@@ -394,6 +424,13 @@ impl Parent {
                         && Self::vouches_for_content(false, false, p_node, node);
                 }
 
+                // (restored: by the cutoff time, or for this file and this parent node by the caller's per-file
+                //  answer; only a file, never a directory, is asked)
+                let restored = restored_by_time
+                    || (node.is_file()
+                        && path.zip(restored_fn.as_ref()).is_some_and(|(path, f)| f(path, node, p_node)));
+                let ignore_ctime = ignore_ctime_opt || restored;
+                let ignore_inode = ignore_inode_opt || restored;
                 let match_ctime =
                     ignore_ctime || p_meta.ctime.zip(meta.ctime).is_none_or(|(x, y)| x == y);
                 let match_inode = ignore_inode
@@ -550,7 +587,7 @@ impl Parent {
         let result = match item {
             TreeType::NewTree((path, node, tree)) => {
                 let parent_result = self
-                    .is_parent(&node, &tree)
+                    .is_parent(&node, &tree, None)
                     .map(|node| node.subtree.unwrap());
                 self.set_dir(be, index, &tree, &node);
                 TreeType::NewTree((path, node, parent_result))
@@ -562,7 +599,7 @@ impl Parent {
             TreeType::Other((path, mut node, open)) => {
                 let (ignore_ctime, ignore_inode) = (self.ignore_ctime, self.ignore_inode);
                 let mut vouch = Vouch::Nothing;
-                let parent = self.is_parent(&node, &node.name());
+                let parent = self.is_parent(&node, &node.name(), Some(path.as_ref()));
                 let parent = match parent {
                     ParentResult::Matched(p_node) => {
                         if p_node.content.iter().flatten().all(|id| index.has_data(id)) {
@@ -640,13 +677,52 @@ mod tests {
             ignore_ctime: false,
             ignore_inode,
             restored_before: None,
+            restored: Restored(None),
             racy_since: None,
             detect_moves: None,
             dir_inodes: None,
             last_vouch: Vouch::Nothing,
         };
 
-        let result = parent.is_parent(&file_with_inode(2), OsStr::new("file"));
+        let result = parent.is_parent(&file_with_inode(2), OsStr::new("file"), None);
+
+        assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
+    }
+
+    /// A file restored from the parent (a new inode and ctime) matches it only
+    /// when the per-file answer says the restore wrote it; the answer is asked
+    /// with the file's path, and for that path only.
+    #[rstest]
+    #[case::answered_true("file", true)]
+    #[case::other_path("other", false)]
+    fn restored_is_decided_per_file(#[case] restored_path: &'static str, #[case] expected_match: bool) {
+        let mut p_node = file_with(0, 1, Some(100));
+        p_node.meta.size = 4;
+        let mut parent = Parent {
+            tree_ids: Vec::new(),
+            trees: vec![ParentTree {
+                tree: Tree { nodes: vec![p_node] },
+                idx: 0,
+                moved: false,
+            }],
+            stack: Vec::new(),
+            below_boundary: false,
+            ignore_ctime: false,
+            ignore_inode: false,
+            restored_before: None,
+            restored: Restored(None),
+            racy_since: None,
+            detect_moves: None,
+            dir_inodes: None,
+            last_vouch: Vouch::Nothing,
+        };
+        parent.set_restored(Some(std::sync::Arc::new(move |path: &Path, _: &Node, _: &Node| {
+            path == Path::new(restored_path)
+        })));
+        let mut local = file_with(0, 2, Some(200));
+        local.meta.size = 4;
+
+        let result = parent.is_parent(&local, OsStr::new("file"), Some(Path::new("file")));
 
         assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
     }
