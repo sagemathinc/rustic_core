@@ -118,6 +118,10 @@ zstd = "0.14.3"
 # for local source/destination
 xattr = "1"
 
+[target.'cfg(unix)'.dependencies]
+# directory-handle-relative file operations for applying a restore plan (already in the tree through tempfile and xattr)
+rustix = { version = "1.1", features = ["fs"] }
+
 [dev-dependencies]
 anyhow = { workspace = true }
 flate2 = "1.1.9"

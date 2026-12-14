@@ -853,3 +853,61 @@ fn a_partial_match_against_a_file_the_dry_plan_removes_writes_every_blob(
     assert!(!target.join("d/k").exists());
     Ok(())
 }
+
+/// `apply_pending` re-validates each entry and its ancestors against the plan before changing it.
+#[rstest]
+#[case("a")]
+#[case("b")]
+#[case("c")]
+#[cfg(unix)]
+fn apply_re_validates_each_entry_and_its_ancestors_before_changing_it(
+    set_up_repo: Result<RepoOpen>,
+    #[case] change: &str,
+) -> Result<()> {
+    let source = TestSource::new(tempdir()?);
+    fs::create_dir(source.path().join("a"))?;
+    fs::write(source.path().join("a/keep"), "keep")?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let restore_dir = tempdir()?;
+    let other = tempdir()?;
+    let target = restore_dir.path().join("test");
+    fs::create_dir_all(target.join("a"))?;
+    fs::write(target.join("a/keep"), "keep")?;
+    if change != "b" {
+        fs::write(target.join("a/extra"), "extra")?;
+    }
+    fs::create_dir(target.join("a/xdir"))?;
+    fs::write(target.join("a/xdir/f"), "f")?;
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let opts = RestoreOptions::default().delete(true).no_ownership(true);
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls, &dest, true)?;
+    fs::write(other.path().join("extra"), "other")?;
+    fs::create_dir(other.path().join("xdir"))?;
+    fs::write(other.path().join("xdir/f"), "other")?;
+    match change {
+        "a" | "b" => {
+            fs::rename(target.join("a"), target.join("a.moved"))?;
+            std::os::unix::fs::symlink(other.path(), target.join("a"))?;
+        }
+        _ => {
+            fs::remove_file(target.join("a/extra"))?;
+            fs::write(target.join("a/extra"), "someone else's")?;
+        }
+    }
+    let err = plan.apply_pending(&dest, &opts).expect_err("refused");
+    assert!(err.to_string().contains("changed while the restore was planned"), "{err}");
+    assert_eq!(fs::read_to_string(other.path().join("extra"))?, "other");
+    assert_eq!(fs::read_to_string(other.path().join("xdir/f"))?, "other");
+    if change == "c" {
+        assert_eq!(fs::read_to_string(target.join("a/extra"))?, "someone else's");
+    }
+    Ok(())
+}

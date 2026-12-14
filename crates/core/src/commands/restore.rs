@@ -336,14 +336,14 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         "would have removed the additional dir: {}",
                         entry.path().display()
                     );
-                    pending.borrow_mut().push(PendingOp::RemoveDir(entry.path().to_path_buf()));
+                    pending.borrow_mut().push(PendingOp::RemoveDir(entry.path().to_path_buf(), entry_id(entry)));
                 }
                 (true, true, false) => {
                     info!(
                         "would have removed the additional file: {}",
                         entry.path().display()
                     );
-                    pending.borrow_mut().push(PendingOp::RemoveFile(entry.path().to_path_buf()));
+                    pending.borrow_mut().push(PendingOp::RemoveFile(entry.path().to_path_buf(), entry_id(entry)));
                     #[cfg(unix)]
                     if let Ok(m) = entry.metadata() {
                         use std::os::unix::fs::MetadataExt;
@@ -575,14 +575,28 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
     Ok(restore_infos)
 }
 
+/// The device and inode of a destination entry, as walked (not followed); None where they can't be read.
+fn entry_id(entry: &DirEntry) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        entry.metadata().ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = entry;
+        None
+    }
+}
+
 /// A change to the destination that a real plan makes as it walks, recorded by a dry one (see
 /// [`RestorePlan::apply_pending`]).
 #[derive(Debug, Clone)]
 enum PendingOp {
-    /// Remove an additional directory (with `delete`)
-    RemoveDir(PathBuf),
-    /// Remove an additional file (with `delete`)
-    RemoveFile(PathBuf),
+    /// Remove an additional directory (with `delete`): its path, and its device and inode when walked
+    RemoveDir(PathBuf, Option<(u64, u64)>),
+    /// Remove an additional file (with `delete`): its path, and its device and inode when walked
+    RemoveFile(PathBuf, Option<(u64, u64)>),
     /// Create a directory the destination lacks
     CreateDir(PathBuf),
     /// The destination holds another type of entry where a directory must go, and `delete` is off: a real plan fails
@@ -616,12 +630,25 @@ impl RestorePlan {
     /// * If a directory can't be created, or (with `strict`) an entry can't be removed.
     /// * If a directory must go where the destination holds another type of entry and `delete` is off.
     pub fn apply_pending(&self, dest: &LocalDestination, opts: &RestoreOptions) -> RusticResult<()> {
+        #[cfg(unix)]
+        {
+            self.apply_pending_unix(dest, opts)
+        }
+        #[cfg(not(unix))]
+        {
+            self.apply_pending_by_path(dest, opts)
+        }
+    }
+
+    /// `apply_pending` by path (systems without the handle-relative calls).
+    #[cfg(not(unix))]
+    fn apply_pending_by_path(&self, dest: &LocalDestination, opts: &RestoreOptions) -> RusticResult<()> {
         for op in &self.pending {
             match op {
-                PendingOp::RemoveDir(p) => {
+                PendingOp::RemoveDir(p, _) => {
                     check_restore_metadata(opts.strict, p, "remove directory", dest.remove_dir(p))?;
                 }
-                PendingOp::RemoveFile(p) => {
+                PendingOp::RemoveFile(p, _) => {
                     check_restore_metadata(opts.strict, p, "remove file", dest.remove_file(p))?;
                 }
                 PendingOp::CreateDir(p) => dest.create_dir(p).map_err(|err| {
@@ -632,16 +659,163 @@ impl RestorePlan {
                     )
                     .attach_context("path", p.display().to_string())
                 })?,
-                PendingOp::NotADirectory(p) => {
-                    return Err(RusticError::new(
-                        ErrorKind::InputOutput,
-                        "Cannot restore the directory `{path}`: the destination holds another type of entry there. Remove it or restore with --delete.",
-                    )
-                    .attach_context("path", p.display().to_string()));
-                }
+                PendingOp::NotADirectory(p) => return Err(not_a_directory(p)),
             }
         }
         Ok(())
+    }
+
+    /// `apply_pending` relative to one handle on the destination: each change walks to its parent directory through
+    /// handles opened without following a symlink, and a removal first checks that the entry is still the one the
+    /// plan walked (same device and inode). The changes are made after the whole dry walk, so the destination may
+    /// have changed in between; anything that isn't as planned is refused.
+    #[cfg(unix)]
+    fn apply_pending_unix(&self, dest: &LocalDestination, opts: &RestoreOptions) -> RusticResult<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let root = dest.path("").map_err(|err| {
+            RusticError::with_source(ErrorKind::InputOutput, "Failed to resolve the destination.", err)
+        })?;
+        let changed = |p: &std::path::Path| {
+            RusticError::new(
+                ErrorKind::InputOutput,
+                "The destination changed while the restore was planned: `{path}` is no longer what the plan found there. Nothing more was changed; run it again.",
+            )
+            .attach_context("path", p.display().to_string())
+        };
+        let io = |p: &std::path::Path, what: &'static str, err: std::io::Error| {
+            RusticError::with_source(ErrorKind::InputOutput, what, err).attach_context("path", p.display().to_string())
+        };
+        let rootfd = nofollow::open_root(&root).map_err(|e| io(&root, "Failed to open the destination `{path}`.", e))?;
+        for op in &self.pending {
+            match op {
+                PendingOp::RemoveDir(p, id) | PendingOp::RemoveFile(p, id) => {
+                    let is_dir = matches!(op, PendingOp::RemoveDir(..));
+                    let rel = p.strip_prefix(&root).map_err(|_| changed(p))?;
+                    let Ok((dir, name)) = nofollow::parent(&rootfd, rel, false) else { return Err(changed(p)) };
+                    let Some(st) = nofollow::stat(&dir, &name) else { continue }; // (already gone)
+                    let now = (st.st_dev as u64, st.st_ino as u64);
+                    if id.is_some_and(|id| id != now) || is_dir != nofollow::is_dir(&st) {
+                        return Err(changed(p));
+                    }
+                    let res = if is_dir { nofollow::remove_tree(&dir, &name) } else { nofollow::unlink(&dir, &name) };
+                    let what = if is_dir { "remove directory" } else { "remove file" };
+                    check_restore_metadata(opts.strict, p, what, res.map_err(|e| crate::backend::local_destination::LocalDestinationErrorKind::FileRemovalFailed(e)))?;
+                }
+                PendingOp::CreateDir(p) => {
+                    let (dir, name) = nofollow::parent(&rootfd, p, true).map_err(|_| changed(p))?;
+                    nofollow::mkdir(&dir, &name).map_err(|e| io(p, "Failed to create the directory `{path}`. Please check the path and try again.", e))?;
+                }
+                PendingOp::NotADirectory(p) => return Err(not_a_directory(p)),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn not_a_directory(p: &std::path::Path) -> Box<RusticError> {
+    RusticError::new(
+        ErrorKind::InputOutput,
+        "Cannot restore the directory `{path}`: the destination holds another type of entry there. Remove it or restore with --delete.",
+    )
+    .attach_context("path", p.display().to_string())
+}
+
+/// Directory-handle-relative file operations that never follow a symlink below the handle they start from.
+#[cfg(unix)]
+mod nofollow {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
+    use std::ffi::{CStr, CString, OsStr};
+    use std::io;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path};
+
+    fn dir_flags() -> OFlags {
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC
+    }
+
+    /// Open the directory `path` as given (the destination root, chosen by the caller).
+    pub(super) fn open_root(path: &Path) -> io::Result<OwnedFd> {
+        Ok(rustix::fs::open(path, dir_flags(), Mode::empty())?)
+    }
+
+    /// Open the directory `name` in `dir` without following a symlink; with `create`, make it first if missing.
+    fn open_sub(dir: &OwnedFd, name: &OsStr, create: bool) -> io::Result<OwnedFd> {
+        let flags = dir_flags() | OFlags::NOFOLLOW;
+        match rustix::fs::openat(dir, name, flags, Mode::empty()) {
+            Err(rustix::io::Errno::NOENT) if create => {
+                match rustix::fs::mkdirat(dir, name, Mode::from_raw_mode(0o777)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                Ok(rustix::fs::openat(dir, name, flags, Mode::empty())?)
+            }
+            r => Ok(r?),
+        }
+    }
+
+    /// The parent directory of `rel` (a relative path of normal components) below `root`, walked one component at a
+    /// time without following a symlink (with `create`, missing ones are made), and the last component's name.
+    pub(super) fn parent(root: &OwnedFd, rel: &Path, create: bool) -> io::Result<(OwnedFd, CString)> {
+        let names: Vec<&OsStr> = rel
+            .components()
+            .map(|c| match c {
+                Component::Normal(n) => Ok(n),
+                _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
+            })
+            .collect::<io::Result<_>>()?;
+        let (last, dirs) = names.split_last().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut dir = root.try_clone()?;
+        for d in dirs {
+            dir = open_sub(&dir, d, create)?;
+        }
+        Ok((dir, CString::new(last.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?))
+    }
+
+    /// The entry `name` in `dir` itself (not followed), or None if it is missing.
+    pub(super) fn stat(dir: &OwnedFd, name: &CStr) -> Option<Stat> {
+        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()
+    }
+
+    pub(super) fn is_dir(st: &Stat) -> bool {
+        FileType::from_raw_mode(st.st_mode) == FileType::Directory
+    }
+
+    pub(super) fn unlink(dir: &OwnedFd, name: &CStr) -> io::Result<()> {
+        Ok(rustix::fs::unlinkat(dir, name, AtFlags::empty())?)
+    }
+
+    /// Make the directory `name` in `dir`; one already there (a real directory, not followed) is fine.
+    pub(super) fn mkdir(dir: &OwnedFd, name: &CStr) -> io::Result<()> {
+        match rustix::fs::mkdirat(dir, name, Mode::from_raw_mode(0o777)) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::EXIST) if stat(dir, name).is_some_and(|st| is_dir(&st)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Remove the directory `name` in `dir` and everything in it, never following a symlink (one inside is removed
+    /// as the link it is).
+    pub(super) fn remove_tree(dir: &OwnedFd, name: &CStr) -> io::Result<()> {
+        let sub = open_sub(dir, OsStr::from_bytes(name.to_bytes()), false)?;
+        let mut children = vec![];
+        for e in rustix::fs::Dir::read_from(&sub)? {
+            let e = e?;
+            let n = e.file_name();
+            if n.to_bytes() != b"." && n.to_bytes() != b".." {
+                children.push(n.to_owned());
+            }
+        }
+        for child in children {
+            match stat(&sub, &child) {
+                Some(st) if is_dir(&st) => remove_tree(&sub, &child)?,
+                Some(_) => unlink(&sub, &child)?,
+                None => {}
+            }
+        }
+        Ok(rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?)
     }
 }
 

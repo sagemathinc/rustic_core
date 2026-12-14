@@ -4101,6 +4101,7 @@ dependencies = [
  "rustic_cdc",
  "rustic_extents",
  "rustic_testing",
+ "rustix",
  "same-file",
  "scrypt 0.12.0",
  "serde",
