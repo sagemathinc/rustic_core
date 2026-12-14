@@ -766,3 +766,45 @@ fn a_file_found_at_an_extra_the_dry_plan_removes_is_restored(set_up_repo: Result
     assert!(!target.join("d/K").exists());
     Ok(())
 }
+
+/// The other name order: the snapshot's `K` is planned before the extra `k` that it opens (on a case-folding filesystem
+/// they are one file; simulated by a hard link). Once the walk has scheduled `k` for removal, `K` must be restored,
+/// whether it was taken as unchanged unread (default) or verified by reading (`verify_existing`).
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[cfg(not(windows))]
+fn a_file_matched_before_the_walk_removes_its_alias_is_restored(
+    set_up_repo: Result<RepoOpen>,
+    #[case] verify: bool,
+) -> Result<()> {
+    let source = TestSource::new(tempdir()?);
+    fs::create_dir(source.path().join("d"))?;
+    fs::write(source.path().join("d/K"), "keep")?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let restore_dir = tempdir()?;
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let first = RestoreOptions::default().no_ownership(true);
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&first, ls.clone(), &dest, false)?;
+    repo.restore(plan, &first, ls, &dest)?;
+    let target = restore_dir.path().join("test");
+    fs::hard_link(target.join("d/K"), target.join("d/k"))?;
+
+    let opts = RestoreOptions::default().delete(true).no_ownership(true).verify_existing(verify);
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, true)?;
+    assert!(plan.restore_size > 0, "K was taken as already there through the k the plan removes (verify={verify})");
+    plan.apply_pending(&dest, &opts)?;
+    repo.restore(plan, &opts, ls, &dest)?;
+    assert_eq!(fs::read_to_string(target.join("d/K"))?, "keep");
+    assert!(!target.join("d/k").exists());
+    Ok(())
+}

@@ -293,6 +293,9 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
     //  case-folding filesystem, `k` opens the extra `K` the plan removes; or a hard link) isn't there once the plan is
     //  applied, so it can't count as restored (sagebrush-agent#968 Codex round 3))
     let removed = std::cell::RefCell::new(std::collections::BTreeSet::<(u64, u64)>::new());
+    // (the snapshot's files a dry plan took as already there, with the file it opened: one planned before the extra it
+    //  opened was scheduled for removal (case folding with K before k in the walk's order) is put right after the walk)
+    let matched = std::cell::RefCell::new(Vec::<(PathBuf, Node, (u64, u64), Option<usize>)>::new());
     let mut additional_existing = false;
 
     let next_entry = |walker: &mut walkdir::IntoIter| -> RusticResult<Option<DirEntry>> {
@@ -416,19 +419,29 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                     path.ancestors().skip(1).any(|a| created.contains(a))
                 };
                 // collect blobs needed for restoring
-                match (
-                    exists,
-                    restore_infos.add_file(
-                        dest,
-                        node,
-                        path.clone(),
-                        repo,
-                        opts.verify_existing,
-                        trust.as_deref_mut(),
-                        absent,
-                        &removed.borrow(),
-                    )?,
-                ) {
+                let added = restore_infos.add_file(
+                    dest,
+                    node,
+                    path.clone(),
+                    repo,
+                    opts.verify_existing,
+                    trust.as_deref_mut(),
+                    absent,
+                    &removed.borrow(),
+                )?;
+                if dry_run
+                    && let Some(id) = restore_infos.last_opened
+                {
+                    match added {
+                        AddFileResult::Existing => matched.borrow_mut().push((path.clone(), node.clone(), id, None)),
+                        AddFileResult::Verified => {
+                            let idx = restore_infos.names.len() - 1;
+                            matched.borrow_mut().push((path.clone(), node.clone(), id, Some(idx)));
+                        }
+                        AddFileResult::Modify => {}
+                    }
+                }
+                match (exists, added) {
                     // Note that exists = false and Existing or Verified can happen if the file is changed between scanning the dir
                     // and calling add_file. So we don't care about exists but trust add_file here.
                     (_, AddFileResult::Existing) => {
@@ -532,6 +545,27 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
         warn!("Note: additional entries exist in destination");
     }
 
+    // (a file taken as already there whose opened file the plan removes after all (an extra planned later in the
+    //  walk, as K is before k on a case-folding filesystem) isn't there once applied: restore it)
+    if dry_run {
+        let removed = removed.borrow();
+        for (path, node, id, verified_idx) in matched.into_inner() {
+            if !removed.contains(&id) {
+                continue;
+            }
+            match verified_idx {
+                Some(idx) => {
+                    restore_infos.unmatch_file(idx);
+                    stats.files.verified = stats.files.verified.saturating_sub(1);
+                }
+                None => {
+                    let _ = restore_infos.add_file(dest, &node, path, repo, opts.verify_existing, None, true, &removed)?;
+                    stats.files.unchanged = stats.files.unchanged.saturating_sub(1);
+                }
+            }
+            stats.files.restore += 1;
+        }
+    }
     restore_infos.stats = stats;
     restore_infos.pending = pending.into_inner();
     p.finish();
@@ -554,6 +588,22 @@ enum PendingOp {
 }
 
 impl RestorePlan {
+    /// Take file `idx` (verified, every blob matching) as not there after all: each of its blob locations is to be
+    /// written, and it isn't reported as verified.
+    fn unmatch_file(&mut self, idx: usize) {
+        for ((_, bl), fls) in &mut self.r {
+            for fl in fls.iter_mut().filter(|fl| fl.file_idx == idx && fl.matches) {
+                fl.matches = false;
+                let length: u64 = bl.data_length().into();
+                self.matched_size = self.matched_size.saturating_sub(length);
+                self.restore_size += length;
+            }
+        }
+        if let Some(v) = self.verified.get_mut(idx) {
+            *v = None;
+        }
+    }
+
     /// Make the changes to the destination that a real plan would have made while walking, recorded by this dry
     /// plan: remove additional entries (with `delete`) and create missing directories, in walk order. With this, a
     /// caller can plan dry (no change to the destination), check the plan (its size, say), and only then change
@@ -996,6 +1046,8 @@ pub struct RestorePlan {
     pub stats: RestoreStats,
     /// A dry plan's record of the changes a real one makes to the destination while walking (see `apply_pending`)
     pending: Vec<PendingOp>,
+    /// The file the last `add_file` opened (device, inode), if any
+    last_opened: Option<(u64, u64)>,
 }
 
 /// [`FileLocation`] contains information about a file within a blob
@@ -1065,6 +1117,13 @@ impl RestorePlan {
         }
         #[cfg(not(unix))]
         let _ = removed;
+        // (which file this call opened, for the dry plan's reconciliation after its walk)
+        self.last_opened = None;
+        #[cfg(unix)]
+        if let Some(m) = open_file.as_ref().and_then(|f| f.metadata().ok()) {
+            use std::os::unix::fs::MetadataExt;
+            self.last_opened = Some((m.dev(), m.ino()));
+        }
 
         // Empty files which exists with correct size should always return Ok(Existing)!
         if file.meta.size == 0
