@@ -802,6 +802,7 @@ fn a_file_matched_before_the_walk_removes_its_alias_is_restored(
     let ls = repo.ls(&node, &LsOptions::default())?;
     let plan = repo.prepare_restore(&opts, ls.clone(), &dest, true)?;
     assert!(plan.restore_size > 0, "K was taken as already there through the k the plan removes (verify={verify})");
+    assert_eq!(plan.matched_size, 0, "K is still reported as matched (verify={verify})");
     plan.apply_pending(&dest, &opts)?;
     repo.restore(plan, &opts, ls, &dest)?;
     assert_eq!(fs::read_to_string(target.join("d/K"))?, "keep");

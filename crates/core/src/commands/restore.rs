@@ -559,6 +559,8 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                 //  removed; every one is written instead)
                 AddFileResult::Modify => restore_infos.unmatch_file(idx),
                 AddFileResult::Existing => {
+                    // (it was counted as matched, unread: it isn't any more)
+                    restore_infos.matched_size = restore_infos.matched_size.saturating_sub(node.meta.size);
                     let _ = restore_infos.add_file(dest, &node, path, repo, opts.verify_existing, None, true, &removed)?;
                     stats.files.unchanged = stats.files.unchanged.saturating_sub(1);
                     stats.files.restore += 1;
