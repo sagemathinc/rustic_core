@@ -282,6 +282,9 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
 
     let mut stats = RestoreStats::default();
     let mut restore_infos = RestorePlan::default();
+    // (a dry plan records, in walk order, the changes a real one makes to the destination as it walks, so a caller
+    //  can check the plan first and then apply exactly those with `RestorePlan::apply_pending`)
+    let pending = std::cell::RefCell::new(Vec::<PendingOp>::new());
     let mut additional_existing = false;
 
     let next_entry = |walker: &mut walkdir::IntoIter| -> RusticResult<Option<DirEntry>> {
@@ -321,12 +324,14 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         "would have removed the additional dir: {}",
                         entry.path().display()
                     );
+                    pending.borrow_mut().push(PendingOp::RemoveDir(entry.path().to_path_buf()));
                 }
                 (true, true, false) => {
                     info!(
                         "would have removed the additional file: {}",
                         entry.path().display()
                     );
+                    pending.borrow_mut().push(PendingOp::RemoveFile(entry.path().to_path_buf()));
                 }
                 (true, false, true) => {
                     check_restore_metadata(
@@ -365,6 +370,9 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                 } else {
                     stats.dirs.restore += 1;
                     debug!("to restore: {}", path.display());
+                    if dry_run {
+                        pending.borrow_mut().push(PendingOp::CreateDir(path.clone()));
+                    }
                     if !dry_run {
                         dest.create_dir(path)
                             .map_err(|err| {
@@ -474,6 +482,7 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                                 "would fail: {} is not a directory in the destination",
                                 path.display()
                             );
+                            pending.borrow_mut().push(PendingOp::NotADirectory(path.clone()));
                         }
                         if mismatch {
                             // if types do not match, first remove the existing file
@@ -503,9 +512,64 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
     }
 
     restore_infos.stats = stats;
+    restore_infos.pending = pending.into_inner();
     p.finish();
 
     Ok(restore_infos)
+}
+
+/// A change to the destination that a real plan makes as it walks, recorded by a dry one (see
+/// [`RestorePlan::apply_pending`]).
+#[derive(Debug, Clone)]
+enum PendingOp {
+    /// Remove an additional directory (with `delete`)
+    RemoveDir(PathBuf),
+    /// Remove an additional file (with `delete`)
+    RemoveFile(PathBuf),
+    /// Create a directory the destination lacks
+    CreateDir(PathBuf),
+    /// The destination holds another type of entry where a directory must go, and `delete` is off: a real plan fails
+    NotADirectory(PathBuf),
+}
+
+impl RestorePlan {
+    /// Make the changes to the destination that a real plan would have made while walking, recorded by this dry
+    /// plan: remove additional entries (with `delete`) and create missing directories, in walk order. With this, a
+    /// caller can plan dry (no change to the destination), check the plan (its size, say), and only then change
+    /// anything, then [`Repository::restore`] this same plan. A real (not dry) plan has nothing pending.
+    ///
+    /// # Errors
+    ///
+    /// * If a directory can't be created, or (with `strict`) an entry can't be removed.
+    /// * If a directory must go where the destination holds another type of entry and `delete` is off.
+    pub fn apply_pending(&self, dest: &LocalDestination, opts: &RestoreOptions) -> RusticResult<()> {
+        for op in &self.pending {
+            match op {
+                PendingOp::RemoveDir(p) => {
+                    check_restore_metadata(opts.strict, p, "remove directory", dest.remove_dir(p))?;
+                }
+                PendingOp::RemoveFile(p) => {
+                    check_restore_metadata(opts.strict, p, "remove file", dest.remove_file(p))?;
+                }
+                PendingOp::CreateDir(p) => dest.create_dir(p).map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InputOutput,
+                        "Failed to create the directory `{path}`. Please check the path and try again.",
+                        err,
+                    )
+                    .attach_context("path", p.display().to_string())
+                })?,
+                PendingOp::NotADirectory(p) => {
+                    return Err(RusticError::new(
+                        ErrorKind::InputOutput,
+                        "Cannot restore the directory `{path}`: the destination holds another type of entry there. Remove it or restore with --delete.",
+                    )
+                    .attach_context("path", p.display().to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Restore the metadata of the files and directories.
@@ -909,6 +973,8 @@ pub struct RestorePlan {
     pub matched_size: u64,
     /// Statistics about the restore.
     pub stats: RestoreStats,
+    /// A dry plan's record of the changes a real one makes to the destination while walking (see `apply_pending`)
+    pending: Vec<PendingOp>,
 }
 
 /// [`FileLocation`] contains information about a file within a blob

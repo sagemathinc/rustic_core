@@ -588,3 +588,111 @@ fn file_matches_node_compares_the_bytes(set_up_repo: Result<RepoOpen>) -> Result
     assert!(!repo.file_matches_node(&dest, &fp, &f)?);
     Ok(())
 }
+
+/// A snapshot of `dir`'s entries (relative path, kind, file bytes), to tell whether anything changed.
+#[cfg(not(windows))]
+fn tree_of(dir: &std::path::Path) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for entry in walkdir::WalkDir::new(dir).sort_by_file_name() {
+        let entry = entry.unwrap();
+        let rel = entry.path().strip_prefix(dir).unwrap().display().to_string();
+        let what = if entry.file_type().is_dir() {
+            "dir".to_string()
+        } else {
+            fs::read_to_string(entry.path()).unwrap_or_default()
+        };
+        out.push((rel, what));
+    }
+    out
+}
+
+#[rstest]
+#[cfg(not(windows))]
+fn a_dry_plan_changes_nothing_and_its_pending_changes_then_restore_like_a_real_plan(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let source = TestSource::new(tempdir()?);
+    fs::create_dir(source.path().join("empty-dir"))?;
+    fs::create_dir(source.path().join("full-dir"))?;
+    fs::write(source.path().join("full-dir/child"), "child")?;
+    fs::create_dir_all(source.path().join("new/deep"))?;
+    fs::write(source.path().join("new/deep/f"), "deep")?;
+    fs::write(source.path().join("file-a"), "file a")?;
+    fs::write(source.path().join("file-b"), "file b")?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let restore_dir = tempdir()?;
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let opts = RestoreOptions::default().delete(true).no_ownership(true);
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    repo.restore(plan, &opts, ls, &dest)?;
+
+    // entries of another type where the snapshot's are, a missing subtree, and the destination's own extras
+    let target = restore_dir.path().join("test");
+    fs::remove_dir(target.join("empty-dir"))?;
+    fs::write(target.join("empty-dir"), "not a directory")?;
+    fs::remove_dir_all(target.join("full-dir"))?;
+    fs::write(target.join("full-dir"), "not a directory")?;
+    fs::remove_file(target.join("file-a"))?;
+    fs::create_dir(target.join("file-a"))?;
+    fs::write(target.join("file-a/inside"), "not in the snapshot")?;
+    fs::remove_dir_all(target.join("new"))?;
+    fs::write(target.join("extra"), "extra")?;
+    fs::create_dir(target.join("extra-dir"))?;
+    fs::write(target.join("extra-dir/x"), "x")?;
+
+    let before = tree_of(restore_dir.path());
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, true)?;
+    assert_eq!(tree_of(restore_dir.path()), before, "a dry plan changed the destination");
+    assert!(plan.restore_size > 0);
+    plan.apply_pending(&dest, &opts)?;
+    repo.restore(plan, &opts, ls, &dest)?;
+
+    assert!(fs::symlink_metadata(target.join("empty-dir"))?.is_dir());
+    assert_eq!(fs::read_to_string(target.join("full-dir/child"))?, "child");
+    assert_eq!(fs::read_to_string(target.join("new/deep/f"))?, "deep");
+    assert_eq!(fs::read_to_string(target.join("file-a"))?, "file a");
+    assert_eq!(fs::read_to_string(target.join("file-b"))?, "file b");
+    let mut names: Vec<_> = fs::read_dir(&target)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<_, _>>()?;
+    names.sort();
+    assert_eq!(names, ["empty-dir", "file-a", "file-b", "full-dir", "new"]);
+    Ok(())
+}
+
+#[rstest]
+#[cfg(not(windows))]
+fn apply_pending_without_delete_refuses_a_directory_it_cannot_create(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let source = TestSource::new(tempdir()?);
+    fs::create_dir(source.path().join("empty-dir"))?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let restore_dir = tempdir()?;
+    fs::create_dir(restore_dir.path().join("test"))?;
+    fs::write(restore_dir.path().join("test/empty-dir"), "not a directory")?;
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let opts = RestoreOptions::default().no_ownership(true);
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls, &dest, true)?;
+    let err = plan.apply_pending(&dest, &opts).expect_err("a directory that can't be created is an error");
+    assert!(err.to_string().contains("Cannot restore the directory"), "{err}");
+    assert_eq!(fs::read_to_string(restore_dir.path().join("test/empty-dir"))?, "not a directory");
+    Ok(())
+}
