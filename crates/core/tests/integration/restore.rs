@@ -733,3 +733,36 @@ fn a_file_beneath_a_symlink_the_dry_plan_will_replace_is_restored(
     }
     Ok(())
 }
+
+/// A file of the snapshot found at an inode the dry plan removes: on a case-folding filesystem, `k` opens the extra `K`
+/// (simulated here by a hard link, the same inode under both names). It must not count as already restored.
+#[rstest]
+#[cfg(not(windows))]
+fn a_file_found_at_an_extra_the_dry_plan_removes_is_restored(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let source = TestSource::new(tempdir()?);
+    fs::create_dir(source.path().join("d"))?;
+    fs::write(source.path().join("d/k"), "keep")?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let opts = RestoreOptions::default().delete(true).no_ownership(true);
+    let restore_dir = tempdir()?;
+    let target = restore_dir.path().join("test");
+    fs::create_dir_all(target.join("d"))?;
+    fs::write(target.join("d/K"), "keep")?;
+    fs::hard_link(target.join("d/K"), target.join("d/k"))?;
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, true)?;
+    assert!(plan.restore_size > 0, "k was matched against the K the plan removes");
+    plan.apply_pending(&dest, &opts)?;
+    repo.restore(plan, &opts, ls, &dest)?;
+    assert_eq!(fs::read_to_string(target.join("d/k"))?, "keep");
+    assert!(!target.join("d/K").exists());
+    Ok(())
+}

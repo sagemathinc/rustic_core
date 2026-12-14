@@ -289,6 +289,10 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
     //  destination shows there now. A symlink in its place, say, leads elsewhere until apply removes it, and a file
     //  found through it must not count as already restored (sagebrush-agent#968 Codex))
     let created = std::cell::RefCell::new(std::collections::BTreeSet::<PathBuf>::new());
+    // (the files, by device and inode, that a dry plan will remove: a file of the snapshot found at one of them (on a
+    //  case-folding filesystem, `k` opens the extra `K` the plan removes; or a hard link) isn't there once the plan is
+    //  applied, so it can't count as restored (sagebrush-agent#968 Codex round 3))
+    let removed = std::cell::RefCell::new(std::collections::BTreeSet::<(u64, u64)>::new());
     let mut additional_existing = false;
 
     let next_entry = |walker: &mut walkdir::IntoIter| -> RusticResult<Option<DirEntry>> {
@@ -336,6 +340,11 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         entry.path().display()
                     );
                     pending.borrow_mut().push(PendingOp::RemoveFile(entry.path().to_path_buf()));
+                    #[cfg(unix)]
+                    if let Ok(m) = entry.metadata() {
+                        use std::os::unix::fs::MetadataExt;
+                        let _ = removed.borrow_mut().insert((m.dev(), m.ino()));
+                    }
                 }
                 (true, false, true) => {
                     check_restore_metadata(
@@ -417,6 +426,7 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         opts.verify_existing,
                         trust.as_deref_mut(),
                         absent,
+                        &removed.borrow(),
                     )?,
                 ) {
                     // Note that exists = false and Existing or Verified can happen if the file is changed between scanning the dir
@@ -1038,9 +1048,23 @@ impl RestorePlan {
         ignore_mtime: bool,
         trust: Option<&mut TrustFn<'_>>,
         absent: bool,
+        removed: &std::collections::BTreeSet<(u64, u64)>,
     ) -> RusticResult<AddFileResult> {
-        // (`absent`: the file can't exist yet once the plan is applied, so nothing at its path now is looked at)
+        // (`absent`: the file can't exist yet once the plan is applied, so nothing at its path now is looked at;
+        //  `removed`: the files a dry plan will remove, by device and inode, which nothing may be matched against)
         let mut open_file = if absent { None } else { dest.get_matching_file(&name, file.meta.size) };
+        #[cfg(unix)]
+        if !removed.is_empty()
+            && let Some(f) = &open_file
+            && let Ok(m) = f.metadata()
+        {
+            use std::os::unix::fs::MetadataExt;
+            if removed.contains(&(m.dev(), m.ino())) {
+                open_file = None;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = removed;
 
         // Empty files which exists with correct size should always return Ok(Existing)!
         if file.meta.size == 0
