@@ -629,6 +629,8 @@ impl RestorePlan {
     ///
     /// * If a directory can't be created, or (with `strict`) an entry can't be removed.
     /// * If a directory must go where the destination holds another type of entry and `delete` is off.
+    /// * On unix: if an entry to change, or one of its ancestors, is no longer what the plan walked. On other systems
+    ///   entries are removed by path, without this check.
     pub fn apply_pending(&self, dest: &LocalDestination, opts: &RestoreOptions) -> RusticResult<()> {
         #[cfg(unix)]
         {
@@ -640,7 +642,9 @@ impl RestorePlan {
         }
     }
 
-    /// `apply_pending` by path (systems without the handle-relative calls).
+    /// `apply_pending` by path (systems without the handle-relative calls). This does NOT re-validate: an entry is
+    /// removed by its path, whatever is there now, and a path may lead through a link. A caller that applies
+    /// `delete` on such a system while others can change the destination needs its own handle-based path.
     #[cfg(not(unix))]
     fn apply_pending_by_path(&self, dest: &LocalDestination, opts: &RestoreOptions) -> RusticResult<()> {
         for op in &self.pending {
@@ -667,8 +671,9 @@ impl RestorePlan {
 
     /// `apply_pending` relative to one handle on the destination: each change walks to its parent directory through
     /// handles opened without following a symlink, and a removal first checks that the entry is still the one the
-    /// plan walked (same device and inode). The changes are made after the whole dry walk, so the destination may
-    /// have changed in between; anything that isn't as planned is refused.
+    /// plan walked (same device and inode); a removal whose device and inode the walk couldn't read is refused. The
+    /// changes are made after the whole dry walk, so the destination may have changed in between; anything that
+    /// isn't as planned is refused.
     #[cfg(unix)]
     fn apply_pending_unix(&self, dest: &LocalDestination, opts: &RestoreOptions) -> RusticResult<()> {
         if self.pending.is_empty() {
@@ -696,7 +701,8 @@ impl RestorePlan {
                     let Ok((dir, name)) = nofollow::parent(&rootfd, rel, false) else { return Err(changed(p)) };
                     let Some(st) = nofollow::stat(&dir, &name) else { continue }; // (already gone)
                     let now = (st.st_dev as u64, st.st_ino as u64);
-                    if id.is_some_and(|id| id != now) || is_dir != nofollow::is_dir(&st) {
+                    // A removal whose identity the walk couldn't read is refused too (fail closed).
+                    if *id != Some(now) || is_dir != nofollow::is_dir(&st) {
                         return Err(changed(p));
                     }
                     let res = if is_dir { nofollow::remove_tree(&dir, &name) } else { nofollow::unlink(&dir, &name) };
@@ -1496,4 +1502,50 @@ fn blob_matches_with_holes(
         }
     };
     Ok(*id == expected)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn plan_with(pending: Vec<PendingOp>) -> RestorePlan {
+        RestorePlan { pending, ..RestorePlan::default() }
+    }
+
+    #[test]
+    fn apply_refuses_a_removal_whose_identity_was_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dest");
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::write(root.join("f"), b"x").unwrap();
+        let dest = LocalDestination::new(root.to_str().unwrap(), false, false).unwrap();
+        let opts = RestoreOptions::default().delete(true);
+        for op in [PendingOp::RemoveFile(root.join("f"), None), PendingOp::RemoveDir(root.join("d"), None)] {
+            assert!(plan_with(vec![op]).apply_pending(&dest, &opts).is_err());
+        }
+        assert!(root.join("f").is_file());
+        assert!(root.join("d").is_dir());
+    }
+
+    #[test]
+    fn apply_removes_an_entry_whose_identity_matches() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dest");
+        std::fs::create_dir_all(root.join("d/e")).unwrap();
+        std::fs::write(root.join("f"), b"x").unwrap();
+        let id = |p: &std::path::Path| {
+            let m = std::fs::symlink_metadata(p).unwrap();
+            Some((m.dev(), m.ino()))
+        };
+        let dest = LocalDestination::new(root.to_str().unwrap(), false, false).unwrap();
+        let opts = RestoreOptions::default().delete(true);
+        let ops = vec![
+            PendingOp::RemoveFile(root.join("f"), id(&root.join("f"))),
+            PendingOp::RemoveDir(root.join("d"), id(&root.join("d"))),
+        ];
+        plan_with(ops).apply_pending(&dest, &opts).unwrap();
+        assert!(!root.join("f").exists());
+        assert!(!root.join("d").exists());
+    }
 }
