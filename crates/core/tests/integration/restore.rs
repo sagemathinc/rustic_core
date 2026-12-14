@@ -854,11 +854,16 @@ fn a_partial_match_against_a_file_the_dry_plan_removes_writes_every_blob(
     Ok(())
 }
 
-/// `apply_pending` re-validates each entry and its ancestors against the plan before changing it.
+/// `apply_pending` re-validates each entry and its ancestors against the plan before changing it: an entry made
+/// again (at whatever inode the filesystem gives it), an entry the plan didn't see beneath a directory it removes, a
+/// changed entry there, and another directory in an ancestor's place are each refused, and kept.
 #[rstest]
 #[case("a")]
 #[case("b")]
 #[case("c")]
+#[case("d")]
+#[case("e")]
+#[case("f")]
 #[cfg(unix)]
 fn apply_re_validates_each_entry_and_its_ancestors_before_changing_it(
     set_up_repo: Result<RepoOpen>,
@@ -889,6 +894,8 @@ fn apply_re_validates_each_entry_and_its_ancestors_before_changing_it(
     let opts = RestoreOptions::default().delete(true).no_ownership(true);
     let ls = repo.ls(&node, &LsOptions::default())?;
     let plan = repo.prepare_restore(&opts, ls, &dest, true)?;
+    // (past any filesystem's timestamp granularity: an entry made from here on has a later ctime than the plan saw)
+    std::thread::sleep(std::time::Duration::from_millis(50));
     fs::write(other.path().join("extra"), "other")?;
     fs::create_dir(other.path().join("xdir"))?;
     fs::write(other.path().join("xdir/f"), "other")?;
@@ -897,8 +904,18 @@ fn apply_re_validates_each_entry_and_its_ancestors_before_changing_it(
             fs::rename(target.join("a"), target.join("a.moved"))?;
             std::os::unix::fs::symlink(other.path(), target.join("a"))?;
         }
-        _ => {
+        "c" => {
             fs::remove_file(target.join("a/extra"))?;
+            fs::write(target.join("a/extra"), "someone else's")?;
+        }
+        "d" => fs::write(target.join("a/xdir/new"), "someone else's")?,
+        "e" => {
+            fs::remove_file(target.join("a/xdir/f"))?;
+            fs::write(target.join("a/xdir/f"), "someone else's")?;
+        }
+        _ => {
+            fs::rename(target.join("a"), target.join("a.moved"))?;
+            fs::create_dir(target.join("a"))?;
             fs::write(target.join("a/extra"), "someone else's")?;
         }
     }
@@ -906,8 +923,11 @@ fn apply_re_validates_each_entry_and_its_ancestors_before_changing_it(
     assert!(err.to_string().contains("changed while the restore was planned"), "{err}");
     assert_eq!(fs::read_to_string(other.path().join("extra"))?, "other");
     assert_eq!(fs::read_to_string(other.path().join("xdir/f"))?, "other");
-    if change == "c" {
-        assert_eq!(fs::read_to_string(target.join("a/extra"))?, "someone else's");
+    match change {
+        "c" | "f" => assert_eq!(fs::read_to_string(target.join("a/extra"))?, "someone else's"),
+        "d" => assert_eq!(fs::read_to_string(target.join("a/xdir/new"))?, "someone else's"),
+        "e" => assert_eq!(fs::read_to_string(target.join("a/xdir/f"))?, "someone else's"),
+        _ => {}
     }
     Ok(())
 }
