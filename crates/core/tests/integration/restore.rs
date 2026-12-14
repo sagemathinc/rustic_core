@@ -808,3 +808,47 @@ fn a_file_matched_before_the_walk_removes_its_alias_is_restored(
     assert!(!target.join("d/k").exists());
     Ok(())
 }
+
+/// A partial match against a file the dry plan removes: the snapshot's 9 MiB `K` matches the local file in every chunk
+/// but the last, and that file is also the extra `k` the plan removes (one file on a case-folding filesystem; a hard
+/// link here). No blob may be taken from it: the whole file is to be written, and the plan's size says so.
+#[rstest]
+#[cfg(not(windows))]
+fn a_partial_match_against_a_file_the_dry_plan_removes_writes_every_blob(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let source = TestSource::new(tempdir()?);
+    fs::create_dir(source.path().join("d"))?;
+    let mut data = vec![0_u8; 9 << 20];
+    let mut x: u32 = 1;
+    for b in data.iter_mut() {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *b = (x >> 24) as u8;
+    }
+    fs::write(source.path().join("d/K"), &data)?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let restore_dir = tempdir()?;
+    let target = restore_dir.path().join("test");
+    fs::create_dir_all(target.join("d"))?;
+    let mut local = data.clone();
+    *local.last_mut().unwrap() ^= 0xff;
+    fs::write(target.join("d/K"), &local)?;
+    fs::hard_link(target.join("d/K"), target.join("d/k"))?;
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let opts = RestoreOptions::default().delete(true).no_ownership(true);
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, true)?;
+    assert_eq!(plan.restore_size, data.len() as u64, "blobs were matched from the file the plan removes");
+    plan.apply_pending(&dest, &opts)?;
+    repo.restore(plan, &opts, ls, &dest)?;
+    assert!(fs::read(target.join("d/K"))? == data, "K isn't the snapshot's");
+    assert!(!target.join("d/k").exists());
+    Ok(())
+}

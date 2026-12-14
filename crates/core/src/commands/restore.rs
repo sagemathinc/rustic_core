@@ -293,9 +293,10 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
     //  case-folding filesystem, `k` opens the extra `K` the plan removes; or a hard link) isn't there once the plan is
     //  applied, so it can't count as restored (sagebrush-agent#968 Codex round 3))
     let removed = std::cell::RefCell::new(std::collections::BTreeSet::<(u64, u64)>::new());
-    // (the snapshot's files a dry plan took as already there, with the file it opened: one planned before the extra it
-    //  opened was scheduled for removal (case folding with K before k in the walk's order) is put right after the walk)
-    let matched = std::cell::RefCell::new(Vec::<(PathBuf, Node, (u64, u64), Option<usize>)>::new());
+    // (the snapshot's files a dry plan read or trusted, with the file it opened, and how it was taken: one planned before
+    //  the extra it opened was scheduled for removal (case folding with K before k in the walk's order) is put right
+    //  after the walk, whether it was taken as already there or only partly (blobs matched from a file then removed))
+    let matched = std::cell::RefCell::new(Vec::<(PathBuf, Node, (u64, u64), AddFileResult, usize)>::new());
     let mut additional_existing = false;
 
     let next_entry = |walker: &mut walkdir::IntoIter| -> RusticResult<Option<DirEntry>> {
@@ -432,14 +433,9 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                 if dry_run
                     && let Some(id) = restore_infos.last_opened
                 {
-                    match added {
-                        AddFileResult::Existing => matched.borrow_mut().push((path.clone(), node.clone(), id, None)),
-                        AddFileResult::Verified => {
-                            let idx = restore_infos.names.len() - 1;
-                            matched.borrow_mut().push((path.clone(), node.clone(), id, Some(idx)));
-                        }
-                        AddFileResult::Modify => {}
-                    }
+                    // (Verified and Modify added the file as the last name; Existing added nothing)
+                    let idx = restore_infos.names.len().saturating_sub(1);
+                    matched.borrow_mut().push((path.clone(), node.clone(), id, added, idx));
                 }
                 match (exists, added) {
                     // Note that exists = false and Existing or Verified can happen if the file is changed between scanning the dir
@@ -549,21 +545,25 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
     //  walk, as K is before k on a case-folding filesystem) isn't there once applied: restore it)
     if dry_run {
         let removed = removed.borrow();
-        for (path, node, id, verified_idx) in matched.into_inner() {
+        for (path, node, id, added, idx) in matched.into_inner() {
             if !removed.contains(&id) {
                 continue;
             }
-            match verified_idx {
-                Some(idx) => {
+            match added {
+                AddFileResult::Verified => {
                     restore_infos.unmatch_file(idx);
                     stats.files.verified = stats.files.verified.saturating_sub(1);
+                    stats.files.restore += 1;
                 }
-                None => {
+                // (partly matched: the blobs it would keep, or lend to other files, come from a file that is then
+                //  removed; every one is written instead)
+                AddFileResult::Modify => restore_infos.unmatch_file(idx),
+                AddFileResult::Existing => {
                     let _ = restore_infos.add_file(dest, &node, path, repo, opts.verify_existing, None, true, &removed)?;
                     stats.files.unchanged = stats.files.unchanged.saturating_sub(1);
+                    stats.files.restore += 1;
                 }
             }
-            stats.files.restore += 1;
         }
     }
     restore_infos.stats = stats;
@@ -588,8 +588,8 @@ enum PendingOp {
 }
 
 impl RestorePlan {
-    /// Take file `idx` (verified, every blob matching) as not there after all: each of its blob locations is to be
-    /// written, and it isn't reported as verified.
+    /// Take file `idx` (verified, or partly matched) as not there after all: each of its blob locations is to be
+    /// written, none is read from it, and it isn't reported as verified.
     fn unmatch_file(&mut self, idx: usize) {
         for ((_, bl), fls) in &mut self.r {
             for fl in fls.iter_mut().filter(|fl| fl.file_idx == idx && fl.matches) {
@@ -1065,6 +1065,7 @@ struct FileLocation {
 
 /// [`AddFileResult`] indicates the result of adding a file to [`FileLocation`]
 // TODO: Add documentation!
+#[derive(Debug, Clone, Copy)]
 enum AddFileResult {
     Existing,
     Verified,
