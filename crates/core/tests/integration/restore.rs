@@ -696,3 +696,40 @@ fn apply_pending_without_delete_refuses_a_directory_it_cannot_create(
     assert_eq!(fs::read_to_string(restore_dir.path().join("test/empty-dir"))?, "not a directory");
     Ok(())
 }
+
+#[rstest]
+#[cfg(not(windows))]
+fn a_file_beneath_a_symlink_the_dry_plan_will_replace_is_restored(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let source = TestSource::new(tempdir()?);
+    fs::create_dir(source.path().join("d"))?;
+    fs::write(source.path().join("d/k"), "keep")?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let opts = RestoreOptions::default().delete(true).no_ownership(true);
+    for dry in [true, false] {
+        let restore_dir = tempdir()?;
+        let target = restore_dir.path().join("test");
+        // d is a symlink to shared/, which holds a k equal to the snapshot's (and isn't in the snapshot)
+        fs::create_dir_all(target.join("shared"))?;
+        fs::write(target.join("shared/k"), "keep")?;
+        std::os::unix::fs::symlink("shared", target.join("d"))?;
+        let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let plan = repo.prepare_restore(&opts, ls.clone(), &dest, dry)?;
+        assert!(plan.restore_size > 0, "dry={dry}: k beneath the symlink counted as already there");
+        plan.apply_pending(&dest, &opts)?;
+        repo.restore(plan, &opts, ls, &dest)?;
+        assert!(fs::symlink_metadata(target.join("d"))?.is_dir(), "dry={dry}");
+        assert_eq!(fs::read_to_string(target.join("d/k"))?, "keep", "dry={dry}");
+        assert!(!target.join("shared").exists(), "dry={dry}");
+    }
+    Ok(())
+}

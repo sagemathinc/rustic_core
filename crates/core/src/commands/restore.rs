@@ -285,6 +285,10 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
     // (a dry plan records, in walk order, the changes a real one makes to the destination as it walks, so a caller
     //  can check the plan first and then apply exactly those with `RestorePlan::apply_pending`)
     let pending = std::cell::RefCell::new(Vec::<PendingOp>::new());
+    // (the directories a dry plan will create: nothing beneath one exists yet once the plan is applied, whatever the
+    //  destination shows there now. A symlink in its place, say, leads elsewhere until apply removes it, and a file
+    //  found through it must not count as already restored (sagebrush-agent#968 Codex))
+    let created = std::cell::RefCell::new(std::collections::BTreeSet::<PathBuf>::new());
     let mut additional_existing = false;
 
     let next_entry = |walker: &mut walkdir::IntoIter| -> RusticResult<Option<DirEntry>> {
@@ -372,6 +376,7 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                     debug!("to restore: {}", path.display());
                     if dry_run {
                         pending.borrow_mut().push(PendingOp::CreateDir(path.clone()));
+                        let _ = created.borrow_mut().insert(path.clone());
                     }
                     if !dry_run {
                         dest.create_dir(path)
@@ -396,6 +401,11 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         std::collections::btree_map::Entry::Occupied(_) => return Ok(()), // this is a hardlink to an existing candidate, will be processed later while setting metadata
                     }
                 }
+                // (beneath a directory this dry plan will create, nothing exists yet: see `created`)
+                let absent = dry_run && {
+                    let created = created.borrow();
+                    path.ancestors().skip(1).any(|a| created.contains(a))
+                };
                 // collect blobs needed for restoring
                 match (
                     exists,
@@ -406,6 +416,7 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         repo,
                         opts.verify_existing,
                         trust.as_deref_mut(),
+                        absent,
                     )?,
                 ) {
                     // Note that exists = false and Existing or Verified can happen if the file is changed between scanning the dir
@@ -1026,8 +1037,10 @@ impl RestorePlan {
         repo: &Repository<S>,
         ignore_mtime: bool,
         trust: Option<&mut TrustFn<'_>>,
+        absent: bool,
     ) -> RusticResult<AddFileResult> {
-        let mut open_file = dest.get_matching_file(&name, file.meta.size);
+        // (`absent`: the file can't exist yet once the plan is applied, so nothing at its path now is looked at)
+        let mut open_file = if absent { None } else { dest.get_matching_file(&name, file.meta.size) };
 
         // Empty files which exists with correct size should always return Ok(Existing)!
         if file.meta.size == 0
