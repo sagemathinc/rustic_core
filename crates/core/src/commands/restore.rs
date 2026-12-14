@@ -740,6 +740,10 @@ fn restore_contents<S: Open>(
 
     let packs: Vec<_> = restore_info
         .into_iter()
+        // (a blob every location of which already holds it needs no read at all: the planner verified those bytes.
+        //  Without this filter its entry still became a read of the existing file, with nowhere to write it, so a
+        //  verified file was read twice, once to verify and once here (sagebrush-agent#886))
+        .filter(|(_, fls)| fls.iter().any(|fl| !fl.matches))
         .map(|((pack_id, bl), fls)| {
             let from_file = fls
                 .iter()
