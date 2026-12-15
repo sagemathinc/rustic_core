@@ -1050,3 +1050,105 @@ fn restoring_over_read_only_entries_sets_their_tags_and_acl(set_up_repo: Result<
     }
     result
 }
+
+/// With `delete`, a dry plan's apply removes additional entries in a directory that is read-only in the destination
+/// (`0555`), and in a read-only directory it removes as a whole, and creates a missing directory in one. Each such
+/// directory is made owner-writable for the change and has its mode put back; the restore then sets the snapshot's.
+#[rstest]
+#[cfg(not(windows))]
+fn apply_changes_read_only_directories_and_puts_their_mode_back(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let source = TestSource::new(tempdir()?);
+    fs::create_dir_all(source.path().join("w/new"))?;
+    fs::write(source.path().join("w/k"), "keep")?;
+    fs::write(source.path().join("w/new/f"), "new")?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let restore_dir = tempdir()?;
+    let t = restore_dir.path().join("test");
+    fs::create_dir_all(t.join("w/sub/deep"))?;
+    fs::write(t.join("w/k"), "keep")?;
+    fs::write(t.join("w/x"), "not in the snapshot")?;
+    fs::write(t.join("w/sub/deep/y"), "not in the snapshot")?;
+    for (p, m) in [("w/sub/deep", 0o555), ("w/sub", 0o555), ("w", 0o555)] {
+        fs::set_permissions(t.join(p), fs::Permissions::from_mode(m))?;
+    }
+    let mode = |p: &str| -> Result<u32> { Ok(fs::metadata(t.join(p))?.permissions().mode() & 0o777) };
+    let opts = RestoreOptions::default().delete(true).no_ownership(true);
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, true)?;
+    let result = (|| -> Result<()> {
+        plan.apply_pending(&dest, &opts)?;
+        assert!(!t.join("w/x").exists(), "the additional file in the read-only directory is still there");
+        assert!(!t.join("w/sub").exists(), "the additional read-only directory is still there");
+        assert!(t.join("w/new").is_dir(), "the missing directory wasn't made");
+        assert_eq!(mode("w")?, 0o555, "the apply left the directory's mode changed");
+        repo.restore(plan, &opts, ls, &dest)?;
+        assert_eq!(fs::read_to_string(t.join("w/new/f"))?, "new");
+        assert_eq!(mode("w")?, 0o755);
+        Ok(())
+    })();
+    let _ = fs::set_permissions(t.join("w"), fs::Permissions::from_mode(0o755));
+    for p in ["w/sub", "w/sub/deep"] {
+        let _ = fs::set_permissions(t.join(p), fs::Permissions::from_mode(0o755));
+    }
+    result
+}
+
+/// With `delete`, a removal that fails fails the restore, strict or not (here a real plan's, in a directory that isn't
+/// writable), and so does a destination directory the walk can't read: an additional entry in it would otherwise be
+/// kept without a word.
+#[rstest]
+#[cfg(not(windows))]
+fn with_delete_a_removal_that_fails_or_an_unreadable_directory_fails_the_restore(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let source = TestSource::new(tempdir()?);
+    fs::create_dir(source.path().join("w"))?;
+    fs::write(source.path().join("w/k"), "keep")?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let opts = RestoreOptions::default().delete(true).no_ownership(true);
+    let restore_dir = tempdir()?;
+    if fs::metadata(restore_dir.path())?.uid() == 0 {
+        eprintln!("(as root nothing is refused: skipped)");
+        return Ok(());
+    }
+    let t = restore_dir.path().join("test");
+    fs::create_dir_all(t.join("w"))?;
+    fs::write(t.join("w/k"), "keep")?;
+    fs::write(t.join("w/x"), "not in the snapshot")?;
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let result = (|| -> Result<()> {
+        fs::set_permissions(t.join("w"), fs::Permissions::from_mode(0o555))?;
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let err = repo.prepare_restore(&opts, ls, &dest, false).expect_err("a failed removal is an error");
+        assert!(err.to_string().contains("remove file"), "{err}");
+        assert!(t.join("w/x").exists());
+
+        fs::set_permissions(t.join("w"), fs::Permissions::from_mode(0o000))?;
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let err = repo.prepare_restore(&opts, ls, &dest, true).expect_err("an unreadable directory is an error");
+        assert!(err.to_string().contains("inspect the destination"), "{err}");
+        // (without delete, as before: what can't be read is only logged)
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let _plan = repo.prepare_restore(&opts.delete(false), ls, &dest, true)?;
+        Ok(())
+    })();
+    let _ = fs::set_permissions(t.join("w"), fs::Permissions::from_mode(0o755));
+    result
+}

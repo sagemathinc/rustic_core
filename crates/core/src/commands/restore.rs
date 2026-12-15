@@ -313,10 +313,12 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                     }
                     return Ok(Some(entry));
                 }
-                Err(err) if opts.strict => {
+                // (with `delete`, an entry the walk can't read may hide additional entries that would then be left in
+                //  place, so it fails the restore as in a strict one)
+                Err(err) if opts.strict || opts.delete => {
                     return Err(RusticError::with_source(
                         ErrorKind::InputOutput,
-                        "Strict restore failed to inspect destination.",
+                        "Restore failed to inspect the destination.",
                         err,
                     ));
                 }
@@ -368,20 +370,10 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                     }
                 }
                 (true, false, true) => {
-                    check_restore_metadata(
-                        opts.strict,
-                        entry.path(),
-                        "remove directory",
-                        dest.remove_dir(entry.path()),
-                    )?;
+                    check_removal(entry.path(), "remove directory", dest.remove_dir(entry.path()))?;
                 }
                 (true, false, false) => {
-                    check_restore_metadata(
-                        opts.strict,
-                        entry.path(),
-                        "remove file",
-                        dest.remove_file(entry.path()),
-                    )?;
+                    check_removal(entry.path(), "remove file", dest.remove_file(entry.path()))?;
                 }
                 (false, _, _) => {
                     additional_existing = true;
@@ -733,18 +725,19 @@ impl RestorePlan {
     ///
     /// # Errors
     ///
-    /// * If a directory can't be created, or (with `strict`) an entry can't be removed.
+    /// * If a directory can't be created, or an entry can't be removed (strict or not). A directory that isn't
+    ///   owner-writable is made so for the change in it, then has its mode put back.
     /// * If a directory must go where the destination holds another type of entry and `delete` is off.
     /// * On unix: if an entry to change, or one of its ancestors, is no longer what the plan walked. On other systems
     ///   entries are removed by path, without this check.
-    pub fn apply_pending(&self, dest: &LocalDestination, opts: &RestoreOptions) -> RusticResult<()> {
+    pub fn apply_pending(&self, dest: &LocalDestination, _opts: &RestoreOptions) -> RusticResult<()> {
         #[cfg(unix)]
         {
-            self.apply_pending_unix(dest, opts)
+            self.apply_pending_unix(dest)
         }
         #[cfg(not(unix))]
         {
-            self.apply_pending_by_path(dest, opts)
+            self.apply_pending_by_path(dest)
         }
     }
 
@@ -752,14 +745,14 @@ impl RestorePlan {
     /// removed by its path, whatever is there now, and a path may lead through a link. A caller that applies
     /// `delete` on such a system while others can change the destination needs its own handle-based path.
     #[cfg(not(unix))]
-    fn apply_pending_by_path(&self, dest: &LocalDestination, opts: &RestoreOptions) -> RusticResult<()> {
+    fn apply_pending_by_path(&self, dest: &LocalDestination) -> RusticResult<()> {
         for op in &self.pending {
             match op {
                 PendingOp::RemoveDir(p, _) => {
-                    check_restore_metadata(opts.strict, p, "remove directory", dest.remove_dir(p))?;
+                    check_removal(p, "remove directory", dest.remove_dir(p))?;
                 }
                 PendingOp::RemoveFile(p, _) => {
-                    check_restore_metadata(opts.strict, p, "remove file", dest.remove_file(p))?;
+                    check_removal(p, "remove file", dest.remove_file(p))?;
                 }
                 PendingOp::CreateDir(p) => dest.create_dir(p).map_err(|err| {
                     RusticError::with_source(
@@ -786,7 +779,7 @@ impl RestorePlan {
     /// changed. (A change within the filesystem's timestamp granularity of the walk's own reading, at the same inode,
     /// can't be told apart.)
     #[cfg(unix)]
-    fn apply_pending_unix(&self, dest: &LocalDestination, opts: &RestoreOptions) -> RusticResult<()> {
+    fn apply_pending_unix(&self, dest: &LocalDestination) -> RusticResult<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -819,7 +812,7 @@ impl RestorePlan {
                         return Err(changed(p));
                     }
                     let res = state.unlink(&dir, &name, &st);
-                    check_restore_metadata(opts.strict, p, "remove file", res.map_err(crate::backend::local_destination::LocalDestinationErrorKind::FileRemovalFailed))?;
+                    check_removal(p, "remove file", res.map_err(crate::backend::local_destination::LocalDestinationErrorKind::FileRemovalFailed))?;
                 }
                 PendingOp::RemoveDir(p, manifest) => {
                     let rel = p.strip_prefix(&root).map_err(|_| changed(p))?;
@@ -831,7 +824,7 @@ impl RestorePlan {
                     match state.remove_tree(&dir, &name, m) {
                         Ok(true) => {}
                         Ok(false) => return Err(changed(p)),
-                        Err(e) => check_restore_metadata(opts.strict, p, "remove directory", Err(crate::backend::local_destination::LocalDestinationErrorKind::FileRemovalFailed(e)))?,
+                        Err(e) => check_removal(p, "remove directory", Err(crate::backend::local_destination::LocalDestinationErrorKind::FileRemovalFailed(e)))?,
                     }
                 }
                 PendingOp::CreateDir(p) => {
@@ -983,17 +976,45 @@ mod nofollow {
             }
         }
 
+        /// Run `f` with the directory `dir` owner-writable: one that isn't (a `0555` directory, say) is made so for
+        /// `f` and has its mode put back after, whatever `f` returns. A directory whose mode can't be changed (one
+        /// owned by another user) is left as it is, and `f`'s change in it fails as it would have. Both mode changes
+        /// are this apply's own, so the directory's moved ctime isn't taken for a change by someone else.
+        fn with_write<T>(&mut self, dir: &OwnedFd, f: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+            let old = rustix::fs::fstat(dir).ok().map(|st| st.st_mode & 0o7777);
+            let made = match old {
+                Some(m) if m & 0o200 == 0 => {
+                    rustix::fs::fchmod(dir, Mode::from_raw_mode(m | 0o200)).is_ok()
+                }
+                _ => false,
+            };
+            if made {
+                self.note_change(dir);
+            }
+            let res = f(self);
+            if let (true, Some(m)) = (made, old) {
+                let back = rustix::fs::fchmod(dir, Mode::from_raw_mode(m));
+                self.note_change(dir);
+                if let Err(e) = back {
+                    return res.and(Err(e.into()));
+                }
+            }
+            res
+        }
+
         pub(super) fn unlink(&mut self, dir: &OwnedFd, name: &CStr, st: &Stat) -> io::Result<()> {
-            rustix::fs::unlinkat(dir, name, AtFlags::empty())?;
-            let _ = self.unlinked.insert(id_of(st));
-            self.note_change(dir);
-            Ok(())
+            self.with_write(dir, |me| {
+                rustix::fs::unlinkat(dir, name, AtFlags::empty())?;
+                let _ = me.unlinked.insert(id_of(st));
+                me.note_change(dir);
+                Ok(())
+            })
         }
 
         /// Make the directory `name` in `dir` (at `rel`); one already there (a real directory, not followed) is fine.
         /// Either way it is recorded as made here.
         pub(super) fn mkdir(&mut self, dir: &OwnedFd, name: &CStr, rel: &Path) -> io::Result<()> {
-            match rustix::fs::mkdirat(dir, name, Mode::from_raw_mode(0o777)) {
+            match self.with_write(dir, |_| Ok(rustix::fs::mkdirat(dir, name, Mode::from_raw_mode(0o777))))? {
                 Ok(()) => self.note_change(dir),
                 Err(rustix::io::Errno::EXIST) if stat(dir, name).is_some_and(|st| is_dir(&st)) => {}
                 Err(e) => return Err(e.into()),
@@ -1024,21 +1045,27 @@ mod nofollow {
                     children.push(n.to_owned());
                 }
             }
-            for child in children {
-                let Some(cst) = stat(&sub, &child) else { continue };
-                match m.entries.get(OsStr::from_bytes(child.to_bytes())) {
-                    Some(ManifestEntry::Dir(cm)) if is_dir(&cst) => {
-                        if !self.remove_tree(&sub, &child, cm)? {
-                            return Ok(false);
+            let emptied = self.with_write(&sub, |me| {
+                for child in children {
+                    let Some(cst) = stat(&sub, &child) else { continue };
+                    match m.entries.get(OsStr::from_bytes(child.to_bytes())) {
+                        Some(ManifestEntry::Dir(cm)) if is_dir(&cst) => {
+                            if !me.remove_tree(&sub, &child, cm)? {
+                                return Ok(false);
+                            }
                         }
+                        Some(ManifestEntry::Other(id)) if !is_dir(&cst) && me.entry_ok(id, &EntryId::of_stat(&cst)) => {
+                            me.unlink(&sub, &child, &cst)?;
+                        }
+                        _ => return Ok(false), // (not seen by the plan, or changed: kept)
                     }
-                    Some(ManifestEntry::Other(id)) if !is_dir(&cst) && self.entry_ok(id, &EntryId::of_stat(&cst)) => {
-                        self.unlink(&sub, &child, &cst)?;
-                    }
-                    _ => return Ok(false), // (not seen by the plan, or changed: kept)
                 }
+                Ok(true)
+            })?;
+            if !emptied {
+                return Ok(false);
             }
-            match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+            match self.with_write(dir, |_| Ok(rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)))? {
                 Ok(()) => {
                     self.note_change(dir);
                     Ok(true)
@@ -1198,6 +1225,16 @@ pub(crate) fn set_metadata(
     check("set permissions", dest.set_permission(path, node))?;
     check("set file times", dest.set_times(path, &node.meta))?;
     Ok(())
+}
+
+/// A removal (with `delete`) that failed fails the restore, strict or not: the destination would otherwise keep an entry
+/// the snapshot doesn't have, and say nothing.
+fn check_removal(path: &std::path::Path, action: &str, result: LocalDestinationResult<()>) -> RusticResult<()> {
+    result.map_err(|err| {
+        RusticError::with_source(ErrorKind::InputOutput, "Restore failed to {action} `{path}`.", err)
+            .attach_context("action", action)
+            .attach_context("path", path.display().to_string())
+    })
 }
 
 fn check_restore_metadata(
