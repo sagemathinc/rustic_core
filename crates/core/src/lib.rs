@@ -164,7 +164,7 @@ pub use crate::{
     },
     commands::{
         backup::{BackupOptions, DETECT_MOVES_MAX_ENTRIES, ParentOptions, RESTORED_BEFORE_MARGIN},
-        check::{CheckOptions, CheckResults, ReadSubsetOption},
+        check::{CheckOptions, CheckResults, MAX_PROBLEMS, ReadSubsetOption, SnapshotVerification},
         config::ConfigOptions,
         copy::CopySnapshot,
         forget::{ForgetGroup, ForgetGroups, ForgetSnapshot, KeepOptions},

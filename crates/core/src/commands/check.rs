@@ -27,7 +27,7 @@ use crate::{
     error::RusticResult,
     id::Id,
     index::{
-        GlobalIndex, ReadGlobalIndex,
+        GlobalIndex, ReadGlobalIndex, ReadIndex,
         binarysorted::{IndexCollector, IndexType},
     },
     progress::Progress,
@@ -746,7 +746,15 @@ fn check_pack(
 
             // TODO: this is identical to backend/decrypt.rs; unify these two parts!
             if let Some(length) = blob.uncompressed_length {
-                blob_data = decode_all(&*blob_data).unwrap();
+                // (a blob that doesn't decompress is a finding, not a panic: the pack's bytes are the input here)
+                blob_data = match decode_all(&*blob_data) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        collector.add_error(CheckError::PackBlobLengthMismatch { id, blob_id });
+                        p.inc(blob.length.into());
+                        continue;
+                    }
+                };
                 if blob_data.len() != length.get() as usize {
                     collector.add_error(CheckError::PackBlobLengthMismatch { id, blob_id });
                 }
@@ -827,6 +835,196 @@ fn check_pack(
     }
     p.inc(u64::from(header_len) + 4);
     Ok(())
+}
+
+/// What [`Repository::verify_snapshot`](crate::Repository::verify_snapshot) found for one snapshot's tree.
+#[derive(Debug, Default, Clone)]
+#[non_exhaustive]
+pub struct SnapshotVerification {
+    /// Trees read, decrypted and checked against their ids.
+    pub trees: u64,
+    /// Packs holding the snapshot's blobs (its trees and its files' contents).
+    pub packs: u64,
+    /// Their total size in bytes, as the index gives it.
+    pub pack_bytes: u64,
+    /// Whether every one of those packs was read and each blob in it decrypted and checked against its id.
+    pub read_data: bool,
+    /// Why the snapshot doesn't verify (the first [`MAX_PROBLEMS`] of them); empty when it does.
+    pub problems: Vec<String>,
+    /// How many problems were found in all, including those not listed.
+    pub problem_count: u64,
+    /// Index files that couldn't be read: not a problem of the snapshot in themselves (a blob listed only there is
+    /// one), but worth reporting.
+    pub unreadable_index_files: Vec<String>,
+}
+
+/// The number of problems [`SnapshotVerification::problems`] lists.
+pub const MAX_PROBLEMS: usize = 50;
+
+impl SnapshotVerification {
+    fn problem(&mut self, what: String) {
+        self.problem_count += 1;
+        if self.problems.len() < MAX_PROBLEMS {
+            self.problems.push(what);
+        }
+    }
+}
+
+/// Verifies one snapshot's tree, and nothing else in the repository: every tree it reaches is read, decrypted and
+/// checked against its id, every blob it names must be in the index, and every pack holding those blobs must be
+/// present at the size the index gives. With `read_data`, those packs are read in full and each blob in them is
+/// checked as `check --read-data` does. Findings about other snapshots' packs (missing, unreferenced) are not
+/// reported, so one damaged snapshot doesn't make every other one fail.
+///
+/// The index is read here from every index file, not taken from the repository's own (which may have been loaded
+/// from a given list of index files): an index file that can't be read is reported in `unreadable_index_files`, and
+/// the snapshot fails only if it needs a blob listed there alone.
+pub(crate) fn verify_snapshot_tree<S: Open>(
+    repo: &Repository<S>,
+    root: TreeId,
+    read_data: bool,
+) -> RusticResult<SnapshotVerification> {
+    let be = repo.dbe();
+    let mut v = SnapshotVerification {
+        read_data,
+        ..Default::default()
+    };
+
+    let mut index_packs: HashMap<PackId, IndexPack> = HashMap::new();
+    let mut index_collector = IndexCollector::new(IndexType::Full);
+    let p = repo.progress_counter("verifying: reading the index...");
+    for index in be.stream_all::<IndexFile>(&p)? {
+        match index {
+            Ok((_, index)) => {
+                index_collector.extend(index.packs.clone());
+                for pack in index.packs {
+                    _ = index_packs.insert(pack.id, pack);
+                }
+            }
+            Err(err) => v.unreadable_index_files.push(err.to_string()),
+        }
+    }
+    p.finish();
+    let index = GlobalIndex::new_from_index(index_collector.into_index());
+
+    // (the trees, from the root: each read once, by id)
+    let mut packs = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![(PathBuf::from("/"), root)];
+    let p = repo.progress_counter("verifying trees...");
+    while let Some((path, id)) = todo.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(entry) = index.get_tree(&id) else {
+            v.problem(format!(
+                "tree {id} ({}) is not in the index",
+                path.display()
+            ));
+            continue;
+        };
+        _ = packs.insert(entry.pack);
+        let data = match entry.read_data(be) {
+            Ok(data) => data,
+            Err(err) => {
+                v.problem(format!(
+                    "tree {id} ({}) can't be read: {err}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        if TreeId::from(hash(&data)) != id {
+            v.problem(format!(
+                "tree {id} ({}) doesn't match its id",
+                path.display()
+            ));
+            continue;
+        }
+        let tree: crate::blob::tree::Tree = match serde_json::from_slice(&data) {
+            Ok(tree) => tree,
+            Err(err) => {
+                v.problem(format!(
+                    "tree {id} ({}) doesn't parse: {err}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        v.trees += 1;
+        p.inc(1);
+        for node in tree.nodes {
+            let at = path.join(node.name());
+            match node.node_type {
+                NodeType::File => match &node.content {
+                    None => v.problem(format!("file {} has no content list", at.display())),
+                    Some(content) => {
+                        for (i, blob) in content.iter().enumerate() {
+                            if blob.is_null() {
+                                v.problem(format!("file {} blob {i} has a null id", at.display()));
+                            } else if let Some(entry) = index.get_data(blob) {
+                                _ = packs.insert(entry.pack);
+                            } else {
+                                v.problem(format!(
+                                    "file {} blob {blob} is not in the index",
+                                    at.display()
+                                ));
+                            }
+                        }
+                    }
+                },
+                NodeType::Dir => match node.subtree {
+                    None => v.problem(format!("directory {} has no subtree", at.display())),
+                    Some(sub) if sub.is_null() => {
+                        v.problem(format!("directory {} has a null subtree", at.display()));
+                    }
+                    Some(sub) => todo.push((at, sub)),
+                },
+                _ => {}
+            }
+        }
+    }
+    p.finish();
+
+    // (the packs: present, at the index's size)
+    let listed: HashMap<Id, u32> = be.list_with_size(FileType::Pack)?.into_iter().collect();
+    let mut present = Vec::new();
+    for id in packs {
+        let Some(pack) = index_packs.get(&id) else {
+            v.problem(format!("pack {id} is not in the index"));
+            continue;
+        };
+        let size = pack.pack_size();
+        v.packs += 1;
+        v.pack_bytes += u64::from(size);
+        match listed.get(&*id) {
+            None => v.problem(format!("pack {id} is missing")),
+            Some(&got) if got != size => {
+                v.problem(format!("pack {id} is {got} bytes; the index says {size}"));
+            }
+            Some(_) => present.push(pack.clone()),
+        }
+    }
+
+    if read_data {
+        let total = present.iter().map(|pack| u64::from(pack.pack_size())).sum();
+        let p = repo.progress_bytes("verifying pack data...");
+        p.set_length(total);
+        let collector = CheckResultsCollector::default();
+        present.into_par_iter().for_each(|pack| {
+            let id = pack.id;
+            if let Err(err) = check_pack(be, pack, &p, &collector) {
+                collector.add_error(CheckError::ErrorCheckingPack { id, source: err });
+            }
+        });
+        p.finish();
+        for (level, err) in collector.into_check_results().0 {
+            if level == CheckErrorLevel::Error {
+                v.problem(err.to_string());
+            }
+        }
+    }
+    Ok(v)
 }
 
 #[non_exhaustive]

@@ -1077,6 +1077,23 @@ impl<S: Open> Repository<S> {
         check_repository(self, opts, trees)
     }
 
+    /// Verify one snapshot's tree and the packs it uses, and nothing else (see
+    /// [`SnapshotVerification`](crate::SnapshotVerification)): its trees read, decrypted and checked against their
+    /// ids, its blobs in the index, its packs present at their size, and with `read_data` each of those packs read
+    /// and every blob in it checked. Problems of other snapshots' packs are not reported.
+    ///
+    /// # Errors
+    ///
+    /// * If the index or the pack list can't be read at all. A problem of the snapshot itself is a finding, not an
+    ///   error.
+    pub fn verify_snapshot(
+        &self,
+        tree: TreeId,
+        read_data: bool,
+    ) -> RusticResult<commands::check::SnapshotVerification> {
+        commands::check::verify_snapshot_tree(self, tree, read_data)
+    }
+
     /// Get the plan about what should be pruned and/or repacked.
     ///
     /// # Arguments

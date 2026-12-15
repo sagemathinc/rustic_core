@@ -100,3 +100,108 @@ fn a_corrupt_file_is_found_with_a_warm_cache(#[case] subdir: &str) -> Result<()>
     );
     Ok(())
 }
+
+/// All pack files under a local repository's `data/`.
+fn pack_files(repo_dir: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    for sub in std::fs::read_dir(repo_dir.join("data")).unwrap() {
+        for f in std::fs::read_dir(sub.unwrap().path()).unwrap() {
+            _ = out.insert(f.unwrap().path());
+        }
+    }
+    out
+}
+
+#[test]
+fn verify_snapshot_checks_one_snapshot_and_only_its_packs() -> Result<()> {
+    use rustic_core::{
+        BackupOptions, ConfigOptions, Credentials, KeyOptions, PathList, Repository,
+        RepositoryBackends, RepositoryOptions, repofile::SnapshotFile,
+    };
+    use std::sync::Arc;
+
+    let repo_dir = tempdir()?;
+    let source = tempdir()?;
+    let open = || -> Result<Repository<rustic_core::OpenStatus>> {
+        let be = rustic_backend::LocalBackend::new(repo_dir.path().to_str().unwrap(), None)?;
+        let be = RepositoryBackends::new(Arc::new(be), None);
+        let options = RepositoryOptions::default().no_cache(true);
+        Ok(Repository::new(&options, &be)?.open(&Credentials::password("test"))?)
+    };
+    {
+        let be = rustic_backend::LocalBackend::new(repo_dir.path().to_str().unwrap(), None)?;
+        let be = RepositoryBackends::new(Arc::new(be), None);
+        _ = Repository::new(&RepositoryOptions::default().no_cache(true), &be)?.init(
+            &Credentials::password("test"),
+            &KeyOptions::default(),
+            &ConfigOptions::default(),
+        )?;
+    }
+    let backup = || -> Result<SnapshotFile> {
+        let repo = open()?.to_indexed_ids()?;
+        Ok(repo.backup(
+            &BackupOptions::default().no_scan(true),
+            &PathList::from_iter([source.path()]),
+            SnapshotFile::default(),
+        )?)
+    };
+
+    std::fs::write(source.path().join("one"), vec![7; 10_000])?;
+    let first = backup()?;
+    let before = pack_files(repo_dir.path());
+    std::fs::create_dir(source.path().join("sub"))?;
+    std::fs::write(
+        source.path().join("sub/two"),
+        (0..30_000u32)
+            .map(|i| (i * 31 % 251) as u8)
+            .collect::<Vec<_>>(),
+    )?;
+    let second = backup()?;
+    let new: Vec<_> = pack_files(repo_dir.path())
+        .difference(&before)
+        .cloned()
+        .collect();
+    assert!(!new.is_empty(), "the second backup wrote no pack");
+
+    // (both verify, in both modes)
+    for read_data in [false, true] {
+        for snap in [&first, &second] {
+            let v = open()?.verify_snapshot(snap.tree, read_data)?;
+            assert!(v.problems.is_empty() && v.problem_count == 0, "{v:?}");
+            assert!(
+                v.trees >= 1 && v.packs >= 1 && v.pack_bytes > 0 && v.read_data == read_data,
+                "{v:?}"
+            );
+        }
+    }
+    let v = open()?.verify_snapshot(second.tree, false)?;
+    assert!(v.trees >= 2, "the subdirectory's tree was walked: {v:?}");
+
+    // (the second backup's packs gone: it fails, naming them; the first, which doesn't use them, still verifies)
+    for p in &new {
+        std::fs::remove_file(p)?;
+    }
+    for read_data in [false, true] {
+        let v = open()?.verify_snapshot(second.tree, read_data)?;
+        assert!(v.problem_count > 0, "{v:?}");
+        let v = open()?.verify_snapshot(first.tree, read_data)?;
+        assert!(
+            v.problems.is_empty(),
+            "another snapshot's missing pack failed this one: {v:?}"
+        );
+    }
+
+    // (a byte flipped in each of the first's packs, same size: a full verify fails)
+    for p in pack_files(repo_dir.path()) {
+        let mut bytes = std::fs::read(&p)?;
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x01;
+        std::fs::write(&p, bytes)?;
+    }
+    let v = open()?.verify_snapshot(first.tree, true)?;
+    assert!(
+        v.problem_count > 0,
+        "a corrupt pack passed a full verify: {v:?}"
+    );
+    Ok(())
+}
