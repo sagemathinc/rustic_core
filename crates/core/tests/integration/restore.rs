@@ -931,3 +931,47 @@ fn apply_re_validates_each_entry_and_its_ancestors_before_changing_it(
     }
     Ok(())
 }
+
+/// A read-only directory (0555) and a read-only file (0444) keep their user extended attributes through a restore:
+/// they are set before the mode makes the entry read-only.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn read_only_entries_keep_their_extended_attributes(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let source = TestSource::new(tempdir()?);
+    let ro = source.path().join("ro");
+    fs::create_dir(&ro)?;
+    fs::write(ro.join("f"), "f")?;
+    if xattr::set(&ro, "user.sbcloud.tag", b"dir").is_err() {
+        eprintln!("(user extended attributes unsupported here: skipped)");
+        return Ok(());
+    }
+    xattr::set(ro.join("f"), "user.sbcloud.tag", b"file")?;
+    fs::set_permissions(ro.join("f"), fs::Permissions::from_mode(0o444))?;
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555))?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755))?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    let opts = RestoreOptions::default().strict(true).no_ownership(true);
+    let restore_dir = tempdir()?;
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    repo.restore(plan, &opts, ls, &dest)?;
+    let got = restore_dir.path().join("test/ro");
+    let result = (|| -> Result<()> {
+        assert_eq!(fs::metadata(&got)?.permissions().mode() & 0o777, 0o555);
+        assert_eq!(fs::metadata(got.join("f"))?.permissions().mode() & 0o777, 0o444);
+        assert_eq!(xattr::get(&got, "user.sbcloud.tag")?.as_deref(), Some(&b"dir"[..]));
+        assert_eq!(xattr::get(got.join("f"), "user.sbcloud.tag")?.as_deref(), Some(&b"file"[..]));
+        Ok(())
+    })();
+    let _ = fs::set_permissions(&got, fs::Permissions::from_mode(0o755));
+    result
+}

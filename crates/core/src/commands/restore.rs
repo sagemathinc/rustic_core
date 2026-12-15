@@ -1175,11 +1175,14 @@ pub(crate) fn set_metadata(
         (false, true) => check("set UID/GID", dest.set_uid_gid(path, &node.meta))?,
         (false, false) => check("set user/group", dest.set_user_group(path, &node.meta))?,
     }
-    check("set permissions", dest.set_permission(path, node))?;
+    // (extended attributes before the mode: on an entry the mode makes read-only (a 0555 directory, a 0444 file), the
+    //  kernel refuses `user.*` attributes, and they would be lost. An access ACL set first is then brought in line with
+    //  the mode by chmod, as both were taken together at backup)
     check(
         "set extended attributes",
         dest.set_extended_attributes(path, &node.meta.extended_attributes),
     )?;
+    check("set permissions", dest.set_permission(path, node))?;
     check("set file times", dest.set_times(path, &node.meta))?;
     Ok(())
 }
