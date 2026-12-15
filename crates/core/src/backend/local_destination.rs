@@ -617,6 +617,7 @@ impl LocalDestination {
     ) -> LocalDestinationResult<()> {
         let filename = self.path(item)?;
         let mut done = vec![false; extended_attributes.len()];
+        let mut first_err: Option<LocalDestinationErrorKind> = None;
 
         for curr_name in xattr::list(&filename).map_err(|err| {
             LocalDestinationErrorKind::ListingXattrsFailed {
@@ -636,12 +637,13 @@ impl LocalDestination {
                         }
                     })?;
                     if value != &curr_value {
-                        xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new()))
-                            .map_err(|err| LocalDestinationErrorKind::SettingXattrFailed {
+                        if let Err(err) = xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new())) {
+                            let _ = first_err.get_or_insert(LocalDestinationErrorKind::SettingXattrFailed {
                                 name: name.clone(),
                                 filename: filename.clone(),
                                 source: err,
-                            })?;
+                            });
+                        }
                     }
                     done[index] = true;
                 }
@@ -659,17 +661,19 @@ impl LocalDestination {
 
         for (index, ExtendedAttribute { name, value }) in extended_attributes.iter().enumerate() {
             if !done[index] {
-                xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new())).map_err(
-                    |err| LocalDestinationErrorKind::SettingXattrFailed {
+                if let Err(err) = xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new())) {
+                    let _ = first_err.get_or_insert(LocalDestinationErrorKind::SettingXattrFailed {
                         name: name.clone(),
                         filename: filename.clone(),
                         source: err,
-                    },
-                )?;
+                    });
+                }
             }
         }
 
-        Ok(())
+        // (every attribute is tried, the first failure reported after: one that fails (a user attribute on an entry
+        //  that refuses it) must not keep the others, an access ACL among them, from being set)
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Set length of `item` (relative to the base path)

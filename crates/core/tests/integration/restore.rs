@@ -975,3 +975,78 @@ fn read_only_entries_keep_their_extended_attributes(set_up_repo: Result<RepoOpen
     let _ = fs::set_permissions(&got, fs::Permissions::from_mode(0o755));
     result
 }
+
+/// A restore over existing read-only entries: one the snapshot makes writable gets its new tag; a file that stays
+/// read-only gets its changed tag; a directory gets the snapshot's access ACL (owning group ---, mask r-x) whatever
+/// happens to a tag, so the owning group isn't left with the mask's access.
+#[rstest]
+#[cfg(target_os = "linux")]
+fn restoring_over_read_only_entries_sets_their_tags_and_acl(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    const U: u32 = u32::MAX;
+    let acl = |e: &[(u16, u16, u32)]| -> Vec<u8> {
+        let mut b = 2u32.to_le_bytes().to_vec();
+        for (t, p, i) in e {
+            b.extend_from_slice(&t.to_le_bytes());
+            b.extend_from_slice(&p.to_le_bytes());
+            b.extend_from_slice(&i.to_le_bytes());
+        }
+        b
+    };
+    let want_acl = acl(&[(1, 7, U), (2, 5, 1234), (4, 0, U), (0x10, 5, U), (0x20, 0, U)]);
+    let source = TestSource::new(tempdir()?);
+    let src = source.path();
+    fs::create_dir(src.join("w"))?;
+    fs::write(src.join("w/f"), "f")?;
+    fs::write(src.join("ro"), "ro")?;
+    fs::create_dir(src.join("acl"))?;
+    if xattr::set(src.join("w"), "user.sbcloud.tag", b"new").is_err()
+        || xattr::set(src.join("acl"), "system.posix_acl_access", &want_acl).is_err()
+    {
+        eprintln!("(user extended attributes or ACLs unsupported here: skipped)");
+        return Ok(());
+    }
+    xattr::set(src.join("w/f"), "user.sbcloud.tag", b"new")?;
+    xattr::set(src.join("ro"), "user.sbcloud.tag", b"t2")?;
+    xattr::set(src.join("acl"), "user.sbcloud.tag", b"a")?;
+    fs::set_permissions(src.join("ro"), fs::Permissions::from_mode(0o444))?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest", |_| true)?;
+    // (the destination as it was before: read-only, without the tags or the ACL)
+    let restore_dir = tempdir()?;
+    let t = restore_dir.path().join("test");
+    fs::create_dir_all(t.join("w"))?;
+    fs::write(t.join("w/f"), "f")?;
+    fs::write(t.join("ro"), "ro")?;
+    fs::create_dir(t.join("acl"))?;
+    xattr::set(t.join("ro"), "user.sbcloud.tag", b"t1")?;
+    for (p, m) in [("w/f", 0o444), ("w", 0o555), ("ro", 0o444), ("acl", 0o555)] {
+        fs::set_permissions(t.join(p), fs::Permissions::from_mode(m))?;
+    }
+    let opts = RestoreOptions::default().no_ownership(true);
+    let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    repo.restore(plan, &opts, ls, &dest)?;
+    let mode = |p: &str| -> Result<u32> { Ok(fs::metadata(t.join(p))?.permissions().mode() & 0o777) };
+    let tag = |p: &str| -> Result<Option<Vec<u8>>> { Ok(xattr::get(t.join(p), "user.sbcloud.tag")?) };
+    let result = (|| -> Result<()> {
+        assert_eq!((mode("w")?, tag("w")?.as_deref()), (0o755, Some(&b"new"[..])));
+        assert_eq!((mode("w/f")?, tag("w/f")?.as_deref()), (0o644, Some(&b"new"[..])));
+        assert_eq!((mode("ro")?, tag("ro")?.as_deref()), (0o444, Some(&b"t2"[..])));
+        assert_eq!(mode("acl")?, 0o750);
+        assert_eq!(xattr::get(t.join("acl"), "system.posix_acl_access")?.as_deref(), Some(&want_acl[..]));
+        assert_eq!(tag("acl")?.as_deref(), Some(&b"a"[..]));
+        Ok(())
+    })();
+    for p in ["w", "acl"] {
+        let _ = fs::set_permissions(t.join(p), fs::Permissions::from_mode(0o755));
+    }
+    result
+}

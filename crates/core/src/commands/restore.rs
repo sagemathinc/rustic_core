@@ -1175,9 +1175,22 @@ pub(crate) fn set_metadata(
         (false, true) => check("set UID/GID", dest.set_uid_gid(path, &node.meta))?,
         (false, false) => check("set user/group", dest.set_user_group(path, &node.meta))?,
     }
-    // (extended attributes before the mode: on an entry the mode makes read-only (a 0555 directory, a 0444 file), the
-    //  kernel refuses `user.*` attributes, and they would be lost. An access ACL set first is then brought in line with
-    //  the mode by chmod, as both were taken together at backup)
+    // (extended attributes on an owner-writable entry, then the mode: the kernel refuses `user.*` attributes on an entry
+    //  without owner write, whether the snapshot makes it read-only (a 0555 directory, a 0444 file) or it is read-only
+    //  here already. The final mode then also brings an access ACL set here in line with it, as chmod does: both were
+    //  taken together at backup)
+    #[cfg(unix)]
+    if node.meta.mode.is_some() && !node.is_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(abs) = dest.path(path) {
+            if let Ok(md) = std::fs::symlink_metadata(&abs) {
+                let mode = md.permissions().mode();
+                if !md.file_type().is_symlink() && mode & 0o200 == 0 {
+                    let _ = std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(mode | 0o200));
+                }
+            }
+        }
+    }
     check(
         "set extended attributes",
         dest.set_extended_attributes(path, &node.meta.extended_attributes),
