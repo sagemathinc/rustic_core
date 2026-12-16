@@ -776,7 +776,7 @@ impl<S: Open> Repository<S> {
         //  produce an object that `open_extension` refuses)
         let mut enc = zstd::stream::write::Encoder::new(vec![2_u8], 3).map_err(failed)?;
         enc.window_log(EXTENSION_WINDOW_LOG_MAX).map_err(failed)?;
-        std::io::Write::write_all(&mut enc, data).map_err(failed)?;
+        enc.write_all(data).map_err(failed)?;
         let out = enc.finish().map_err(failed)?;
         crate::crypto::CryptoKey::encrypt_data(&self.extension_key(context), &out)
     }
@@ -784,6 +784,10 @@ impl<S: Open> Repository<S> {
     /// Tests only: seal `zstd` (already compressed, or not) as an extension object of `context`, as a holder of the
     /// key could. `open_extension`'s limits must hold against anything such a writer seals (a valid MAC proves who
     /// wrote an object, not that it is safe to decompress).
+    ///
+    /// # Errors
+    ///
+    /// * If encrypting fails.
     #[cfg(feature = "test-hooks")]
     pub fn seal_extension_raw(&self, context: &str, zstd: &[u8]) -> RusticResult<Vec<u8>> {
         crate::crypto::CryptoKey::encrypt_data(&self.extension_key(context), &[&[2_u8][..], zstd].concat())
@@ -2332,8 +2336,10 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
         .into()
 }
 
-/// The largest zstd window an extension object may use (8 MiB): `seal_extension` never exceeds it, and
-/// `open_extension` refuses a frame that needs more, so a writer can't make a reader allocate a large window.
+/// The largest zstd window (as a log2: 8 MiB) an extension object may use.
+///
+/// `seal_extension` never exceeds it, and `open_extension` refuses a frame that needs more, so a writer can't make
+/// a reader allocate a large window.
 pub const EXTENSION_WINDOW_LOG_MAX: u32 = 23;
 
 /// A zstd frame's magic number, little-endian.

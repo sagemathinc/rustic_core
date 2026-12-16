@@ -20,7 +20,7 @@ use tempfile::tempdir;
 
 use rustic_core::{
     BackupOptions, IndexedFullStatus, IndexedIdsStatus, LsOptions, MergeConflict, ParentOptions,
-    EXTENSION_WINDOW_LOG_MAX, PathEdit, PathList, Repository, TreeChange,
+    PathEdit, PathList, Repository, TreeChange,
     repofile::{Metadata, Node, NodeType, SnapshotFile},
 };
 
@@ -1543,7 +1543,7 @@ fn seal_contract_3_window_is_capped(set_up_repo: Result<RepoOpen>) -> Result<()>
     let sealed = repo.seal_extension_raw("part", &big)?;
     assert!(repo.open_extension("part", &sealed, 1 << 20).is_err(), "a 2^27 window");
     // (at the cap it opens)
-    let ok = zstd_frame(&noise(4096, 3), 3, Some(EXTENSION_WINDOW_LOG_MAX));
+    let ok = zstd_frame(&noise(4096, 3), 3, Some(rustic_core::EXTENSION_WINDOW_LOG_MAX));
     let sealed = repo.seal_extension_raw("part", &ok)?;
     assert_eq!(repo.open_extension("part", &sealed, 1 << 20)?, noise(4096, 3));
     Ok(())
