@@ -191,7 +191,7 @@ pub use crate::{
     },
     repository::{
         IndexedFull, IndexedFullStatus, IndexedIds, IndexedIdsStatus, IndexedTree,
-        IndexedTreesStatus, Open, OpenStatus, Repository, RepositoryOptions,
+        EXTENSION_WINDOW_LOG_MAX, IndexedTreesStatus, Open, OpenStatus, Repository, RepositoryOptions,
         command_input::{CommandInput, CommandInputErrorKind},
         credentials::{CredentialOptions, Credentials},
     },

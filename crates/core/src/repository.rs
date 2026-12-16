@@ -776,6 +776,14 @@ impl<S: Open> Repository<S> {
         crate::crypto::CryptoKey::encrypt_data(&self.extension_key(context), &out)
     }
 
+    /// Tests only: seal `zstd` (already compressed, or not) as an extension object of `context`, as a holder of the
+    /// key could. `open_extension`'s limits must hold against anything such a writer seals (a valid MAC proves who
+    /// wrote an object, not that it is safe to decompress).
+    #[doc(hidden)]
+    pub fn seal_extension_raw(&self, context: &str, zstd: &[u8]) -> RusticResult<Vec<u8>> {
+        crate::crypto::CryptoKey::encrypt_data(&self.extension_key(context), &[&[2_u8][..], zstd].concat())
+    }
+
     /// `sb cloud`: a keyed hash of `data` for naming an extension object, so names reveal nothing about what they
     /// index: HMAC-SHA256 under a subkey derived from the repository's master key and `context` (a blob id is the
     /// SHA-256 of its plaintext, and a one-chunk file's is its whole content's hash: a name made from it would expose
@@ -2311,3 +2319,7 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
         .finalize()
         .into()
 }
+
+/// The largest zstd window an extension object may use (8 MiB): `seal_extension` never exceeds it, and
+/// `open_extension` refuses a frame that needs more, so a writer can't make a reader allocate a large window.
+pub const EXTENSION_WINDOW_LOG_MAX: u32 = 23;

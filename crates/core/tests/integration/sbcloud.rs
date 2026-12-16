@@ -20,7 +20,7 @@ use tempfile::tempdir;
 
 use rustic_core::{
     BackupOptions, IndexedFullStatus, IndexedIdsStatus, LsOptions, MergeConflict, ParentOptions,
-    PathEdit, PathList, Repository, TreeChange,
+    EXTENSION_WINDOW_LOG_MAX, PathEdit, PathList, Repository, TreeChange,
     repofile::{Metadata, Node, NodeType, SnapshotFile},
 };
 
@@ -1443,5 +1443,185 @@ fn extension_names_are_keyed_hashes(set_up_repo: Result<RepoOpen>) -> Result<()>
     // (and not the id itself, nor its plain SHA-256)
     assert_ne!(&a[..], &id[..]);
     assert_ne!(&a[..], &<sha2::Sha256 as sha2::Digest>::digest(id)[..]);
+    Ok(())
+}
+
+// ---- The seal_extension contract (the search index's phase-2 gate) ----
+//
+// A writer holding the key can seal any bytes with a valid MAC, so the MAC proves who wrote an object, not that it is
+// safe to decompress: the decoder's own limits (a capped window, exactly one frame, output cut at the bound) are what
+// protect a reader. `seal_extension_raw` seals arbitrary zstd bytes as such a writer could.
+
+/// One zstd frame of `data` at `level`, with an explicit window log if given.
+fn zstd_frame(data: &[u8], level: i32, window_log: Option<u32>) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut e = zstd::stream::write::Encoder::new(Vec::new(), level).unwrap();
+    if let Some(w) = window_log {
+        e.window_log(w).unwrap();
+    }
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+/// A skippable frame of `n` zero bytes.
+fn skippable_frame(n: usize) -> Vec<u8> {
+    [&[0x50, 0x2A, 0x4D, 0x18][..], &(n as u32).to_le_bytes(), &vec![0; n]].concat()
+}
+
+/// Deterministic, poorly compressible bytes.
+fn noise(n: usize, mut x: u64) -> Vec<u8> {
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+#[rstest]
+fn seal_contract_1_mac_first(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (a 1 GiB bomb with one flipped bit: refused by the MAC, before any decompression)
+    let repo = set_up_repo?;
+    let bomb = {
+        use std::io::Write as _;
+        let mut e = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        let zeros = vec![0u8; 64 << 20];
+        for _ in 0..16 {
+            e.write_all(&zeros).unwrap();
+        }
+        e.finish().unwrap()
+    };
+    let mut sealed = repo.seal_extension_raw("part", &bomb)?;
+    let mid = sealed.len() / 2;
+    sealed[mid] ^= 1;
+    let t = std::time::Instant::now();
+    let err = repo.open_extension("part", &sealed, 1 << 30).unwrap_err().to_string();
+    assert!(!err.contains("Decompressing"), "{err}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    Ok(())
+}
+
+#[rstest]
+fn seal_contract_2_output_is_cut_at_the_bound(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    // (an authentic 1 GiB bomb opened with a 1 MiB bound: refused after about 1 MiB of output, quickly)
+    let repo = set_up_repo?;
+    let bomb = {
+        use std::io::Write as _;
+        let mut e = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        let zeros = vec![0u8; 64 << 20];
+        for _ in 0..16 {
+            e.write_all(&zeros).unwrap();
+        }
+        e.finish().unwrap()
+    };
+    let sealed = repo.seal_extension_raw("part", &bomb)?;
+    let t = std::time::Instant::now();
+    assert!(repo.open_extension("part", &sealed, 1 << 20).is_err());
+    assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    // (and exactly at the bound is fine)
+    let sealed = repo.seal_extension_raw("part", &zstd_frame(&vec![7u8; 1 << 20], 3, None))?;
+    assert_eq!(repo.open_extension("part", &sealed, 1 << 20)?.len(), 1 << 20);
+    assert!(repo.open_extension("part", &sealed, (1 << 20) - 1).is_err());
+    Ok(())
+}
+
+#[rstest]
+fn seal_contract_3_window_is_capped(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let repo = set_up_repo?;
+    // (a frame that declares a 128 MiB window: refused, whatever it holds)
+    let big = zstd_frame(&noise(4096, 3), 3, Some(27));
+    // (check the frame really declares it: no single-segment flag, window descriptor exponent 27)
+    assert_eq!(big[4] & 0x20, 0, "single-segment frames carry no window descriptor");
+    assert_eq!(10 + u32::from(big[5] >> 3), 27);
+    let sealed = repo.seal_extension_raw("part", &big)?;
+    assert!(repo.open_extension("part", &sealed, 1 << 20).is_err(), "a 2^27 window");
+    // (at the cap it opens)
+    let ok = zstd_frame(&noise(4096, 3), 3, Some(EXTENSION_WINDOW_LOG_MAX));
+    let sealed = repo.seal_extension_raw("part", &ok)?;
+    assert_eq!(repo.open_extension("part", &sealed, 1 << 20)?, noise(4096, 3));
+    // (and what seal_extension writes always opens: the largest search object, a 16 MiB manifest, of noise)
+    let plain = noise(16 << 20, 5);
+    let sealed = repo.seal_extension("manifest", &plain)?;
+    assert_eq!(repo.open_extension("manifest", &sealed, 16 << 20)?, plain);
+    Ok(())
+}
+
+#[rstest]
+fn seal_contract_4_exactly_one_frame(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let repo = set_up_repo?;
+    let frame = zstd_frame(b"the one frame", 3, None);
+    let open = |z: &[u8]| repo.open_extension("part", &repo.seal_extension_raw("part", z).unwrap(), 1 << 20);
+    assert_eq!(open(&frame)?, b"the one frame");
+    let refused: &[(&str, Vec<u8>)] = &[
+        ("two frames", [frame.clone(), zstd_frame(b"another", 3, None)].concat()),
+        ("a leading skippable frame", [skippable_frame(8), frame.clone()].concat()),
+        ("a trailing skippable frame", [frame.clone(), skippable_frame(8)].concat()),
+        ("trailing garbage", [frame.clone(), b"not a frame".to_vec()].concat()),
+        ("one trailing byte", [frame.clone(), vec![0]].concat()),
+        ("a truncated frame", frame[..frame.len() - 1].to_vec()),
+        ("no frame", Vec::new()),
+        ("only a skippable frame", skippable_frame(8)),
+    ];
+    for (what, z) in refused {
+        assert!(open(z).is_err(), "{what}");
+    }
+    // (a frame that needs a dictionary: none is ever loaded)
+    let samples: Vec<String> = (0..2000)
+        .map(|i| format!("record {i}: the quick brown fox jumps over the lazy dog {}", i * 7919 % 1000))
+        .collect();
+    let dict = zstd::dict::from_samples(&samples, 4096).unwrap();
+    let mut c = zstd::bulk::Compressor::with_dictionary(3, &dict).unwrap();
+    let with_dict = c.compress(b"record 12: the quick brown fox jumps over the lazy dog 33").unwrap();
+    assert_ne!(with_dict[4] & 0x03, 0, "the frame names its dictionary (Dictionary_ID_flag)");
+    assert!(open(&with_dict).is_err(), "a dictionary frame");
+    Ok(())
+}
+
+#[rstest]
+fn seal_contract_kinds_and_tamper_fuzz(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let repo = set_up_repo?;
+    // (an object of one kind never opens as another)
+    let part = repo.seal_extension("search-part", b"a segment part")?;
+    assert!(repo.open_extension("search-manifest", &part, 1 << 20).is_err());
+    assert_eq!(repo.open_extension("search-part", &part, 1 << 20)?, b"a segment part");
+    // (byte flips and truncations of an authentic object: an error, or the original bytes, never a panic)
+    let plain = noise(5000, 9).repeat(4);
+    let sealed = repo.seal_extension("search-part", &plain)?;
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    for _ in 0..2000 {
+        let mut s = sealed.clone();
+        match next(3) {
+            0 => {
+                let i = next(s.len());
+                s[i] ^= 1 << next(8);
+            }
+            1 => s.truncate(next(s.len())),
+            _ => s.push(next(256) as u8),
+        }
+        if let Ok(p) = repo.open_extension("search-part", &s, 1 << 20) {
+            assert_eq!(p, plain);
+        }
+    }
+    // (a writer with the key: mutated frames sealed authentically: bounded output, never a panic)
+    let frame = zstd_frame(&plain, 3, None);
+    for _ in 0..2000 {
+        let mut z = frame.clone();
+        for _ in 0..1 + next(4) {
+            let i = next(z.len());
+            z[i] = next(256) as u8;
+        }
+        let s = repo.seal_extension_raw("search-part", &z)?;
+        if let Ok(p) = repo.open_extension("search-part", &s, 64 << 10) {
+            assert!(p.len() <= 64 << 10);
+        }
+    }
     Ok(())
 }
