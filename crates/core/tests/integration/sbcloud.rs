@@ -1453,6 +1453,7 @@ fn extension_names_are_keyed_hashes(set_up_repo: Result<RepoOpen>) -> Result<()>
 // protect a reader. `seal_extension_raw` seals arbitrary zstd bytes as such a writer could.
 
 /// One zstd frame of `data` at `level`, with an explicit window log if given.
+#[cfg(feature = "test-hooks")]
 fn zstd_frame(data: &[u8], level: i32, window_log: Option<u32>) -> Vec<u8> {
     use std::io::Write as _;
     let mut e = zstd::stream::write::Encoder::new(Vec::new(), level).unwrap();
@@ -1464,6 +1465,7 @@ fn zstd_frame(data: &[u8], level: i32, window_log: Option<u32>) -> Vec<u8> {
 }
 
 /// A skippable frame of `n` zero bytes.
+#[cfg(feature = "test-hooks")]
 fn skippable_frame(n: usize) -> Vec<u8> {
     [&[0x50, 0x2A, 0x4D, 0x18][..], &(n as u32).to_le_bytes(), &vec![0; n]].concat()
 }
@@ -1480,6 +1482,7 @@ fn noise(n: usize, mut x: u64) -> Vec<u8> {
         .collect()
 }
 
+#[cfg(feature = "test-hooks")]
 #[rstest]
 fn seal_contract_1_mac_first(set_up_repo: Result<RepoOpen>) -> Result<()> {
     // (a 1 GiB bomb with one flipped bit: refused by the MAC, before any decompression)
@@ -1499,10 +1502,11 @@ fn seal_contract_1_mac_first(set_up_repo: Result<RepoOpen>) -> Result<()> {
     let t = std::time::Instant::now();
     let err = repo.open_extension("part", &sealed, 1 << 30).unwrap_err().to_string();
     assert!(!err.contains("Decompressing"), "{err}");
-    assert!(t.elapsed() < std::time::Duration::from_secs(2));
+    assert!(t.elapsed() < Duration::from_secs(2));
     Ok(())
 }
 
+#[cfg(feature = "test-hooks")]
 #[rstest]
 fn seal_contract_2_output_is_cut_at_the_bound(set_up_repo: Result<RepoOpen>) -> Result<()> {
     // (an authentic 1 GiB bomb opened with a 1 MiB bound: refused after about 1 MiB of output, quickly)
@@ -1519,7 +1523,7 @@ fn seal_contract_2_output_is_cut_at_the_bound(set_up_repo: Result<RepoOpen>) -> 
     let sealed = repo.seal_extension_raw("part", &bomb)?;
     let t = std::time::Instant::now();
     assert!(repo.open_extension("part", &sealed, 1 << 20).is_err());
-    assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     // (and exactly at the bound is fine)
     let sealed = repo.seal_extension_raw("part", &zstd_frame(&vec![7u8; 1 << 20], 3, None))?;
     assert_eq!(repo.open_extension("part", &sealed, 1 << 20)?.len(), 1 << 20);
@@ -1527,6 +1531,7 @@ fn seal_contract_2_output_is_cut_at_the_bound(set_up_repo: Result<RepoOpen>) -> 
     Ok(())
 }
 
+#[cfg(feature = "test-hooks")]
 #[rstest]
 fn seal_contract_3_window_is_capped(set_up_repo: Result<RepoOpen>) -> Result<()> {
     let repo = set_up_repo?;
@@ -1541,13 +1546,10 @@ fn seal_contract_3_window_is_capped(set_up_repo: Result<RepoOpen>) -> Result<()>
     let ok = zstd_frame(&noise(4096, 3), 3, Some(EXTENSION_WINDOW_LOG_MAX));
     let sealed = repo.seal_extension_raw("part", &ok)?;
     assert_eq!(repo.open_extension("part", &sealed, 1 << 20)?, noise(4096, 3));
-    // (and what seal_extension writes always opens: the largest search object, a 16 MiB manifest, of noise)
-    let plain = noise(16 << 20, 5);
-    let sealed = repo.seal_extension("manifest", &plain)?;
-    assert_eq!(repo.open_extension("manifest", &sealed, 16 << 20)?, plain);
     Ok(())
 }
 
+#[cfg(feature = "test-hooks")]
 #[rstest]
 fn seal_contract_4_exactly_one_frame(set_up_repo: Result<RepoOpen>) -> Result<()> {
     let repo = set_up_repo?;
@@ -1610,6 +1612,31 @@ fn seal_contract_kinds_and_tamper_fuzz(set_up_repo: Result<RepoOpen>) -> Result<
             assert_eq!(p, plain);
         }
     }
+    Ok(())
+}
+
+#[rstest]
+fn seal_contract_round_trip_at_the_largest_object(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let repo = set_up_repo?;
+    // (and what seal_extension writes always opens: the largest search object, a 16 MiB manifest, of noise)
+    let plain = noise(16 << 20, 5);
+    let sealed = repo.seal_extension("manifest", &plain)?;
+    assert_eq!(repo.open_extension("manifest", &sealed, 16 << 20)?, plain);
+    Ok(())
+}
+
+#[cfg(feature = "test-hooks")]
+#[rstest]
+fn seal_contract_key_holder_fuzz(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let repo = set_up_repo?;
+    let plain = noise(5000, 9).repeat(4);
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
     // (a writer with the key: mutated frames sealed authentically: bounded output, never a panic)
     let frame = zstd_frame(&plain, 3, None);
     for _ in 0..2000 {

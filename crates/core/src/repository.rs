@@ -765,21 +765,26 @@ impl<S: Open> Repository<S> {
     ///
     /// * If compressing or encrypting fails.
     pub fn seal_extension(&self, context: &str, data: &[u8]) -> RusticResult<Vec<u8>> {
-        let mut out = vec![2_u8];
-        zstd::stream::copy_encode(data, &mut out, 3).map_err(|err| {
+        let failed = |err| {
             RusticError::with_source(
                 ErrorKind::Internal,
                 "Compressing an extension object failed.",
                 err,
             )
-        })?;
+        };
+        // (one zstd frame, its window pinned at most at EXTENSION_WINDOW_LOG_MAX, so a later level change can never
+        //  produce an object that `open_extension` refuses)
+        let mut enc = zstd::stream::write::Encoder::new(vec![2_u8], 3).map_err(failed)?;
+        enc.window_log(EXTENSION_WINDOW_LOG_MAX).map_err(failed)?;
+        std::io::Write::write_all(&mut enc, data).map_err(failed)?;
+        let out = enc.finish().map_err(failed)?;
         crate::crypto::CryptoKey::encrypt_data(&self.extension_key(context), &out)
     }
 
     /// Tests only: seal `zstd` (already compressed, or not) as an extension object of `context`, as a holder of the
     /// key could. `open_extension`'s limits must hold against anything such a writer seals (a valid MAC proves who
     /// wrote an object, not that it is safe to decompress).
-    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
     pub fn seal_extension_raw(&self, context: &str, zstd: &[u8]) -> RusticResult<Vec<u8>> {
         crate::crypto::CryptoKey::encrypt_data(&self.extension_key(context), &[&[2_u8][..], zstd].concat())
     }
@@ -816,27 +821,34 @@ impl<S: Open> Repository<S> {
                 "Not an extension object.",
             ));
         };
-        let dec = zstd::stream::read::Decoder::new(z).map_err(|err| {
+        let failed = |err| {
             RusticError::with_source(
                 ErrorKind::Internal,
                 "Decompressing an extension object failed.",
                 err,
             )
-        })?;
+        };
+        let refuse = |why: &'static str| RusticError::new(ErrorKind::Unsupported, why);
+        // (exactly one zstd frame: its magic first, so a leading skippable frame is refused rather than skipped; no
+        //  dictionary is ever loaded, so a frame that needs one fails; the window is capped, so a frame can't make the
+        //  decoder allocate more than 2^EXTENSION_WINDOW_LOG_MAX; the output is read as a stream and cut at max + 1,
+        //  so nothing is allocated from the frame header's content size; and after the frame, the input must be
+        //  exhausted: no trailing frame, skippable frame or garbage)
+        if z.get(..4) != Some(&ZSTD_MAGIC[..]) {
+            return Err(refuse("An extension object that isn't one zstd frame."));
+        }
+        let mut dec = zstd::stream::read::Decoder::with_buffer(z).map_err(failed)?;
+        dec.window_log_max(EXTENSION_WINDOW_LOG_MAX).map_err(failed)?;
+        let mut dec = dec.single_frame();
         let mut out = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(dec, max as u64 + 1), &mut out)
-            .map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::Internal,
-                    "Decompressing an extension object failed.",
-                    err,
-                )
-            })?;
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut dec, max as u64 + 1), &mut out)
+            .map_err(failed)?;
         if out.len() > max {
-            return Err(RusticError::new(
-                ErrorKind::Unsupported,
-                "An extension object larger than its bound.",
-            ));
+            return Err(refuse("An extension object larger than its bound."));
+        }
+        dec.finish_frame().map_err(failed)?;
+        if !dec.into_inner().is_empty() {
+            return Err(refuse("An extension object with bytes after its zstd frame."));
         }
         Ok(out)
     }
@@ -2323,3 +2335,6 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 /// The largest zstd window an extension object may use (8 MiB): `seal_extension` never exceeds it, and
 /// `open_extension` refuses a frame that needs more, so a writer can't make a reader allocate a large window.
 pub const EXTENSION_WINDOW_LOG_MAX: u32 = 23;
+
+/// A zstd frame's magic number, little-endian.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
