@@ -1652,3 +1652,79 @@ fn seal_contract_key_holder_fuzz(set_up_repo: Result<RepoOpen>) -> Result<()> {
     }
     Ok(())
 }
+
+/// A repository under a fixed master key (for objects pinned as fixtures).
+fn fixed_key_repo() -> Result<RepoOpen> {
+    use rustic_core::{
+        ConfigOptions, Credentials, KeyOptions, RepositoryBackends, RepositoryOptions,
+        repofile::MasterKey,
+    };
+    let mk: MasterKey = serde_json::from_str(
+        r#"{"mac":{"k":"EREREREREREREREREREREQ==","r":"IiIiIiIiIiIiIiIiIiIiIg=="},"encrypt":"MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM="}"#,
+    )?;
+    let be = RepositoryBackends::new(
+        std::sync::Arc::new(rustic_testing::backend::in_memory_backend::InMemoryBackend::new()),
+        None,
+    );
+    Ok(Repository::new(&RepositoryOptions::default(), &be)?.init(
+        &Credentials::Masterkey(mk),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?)
+}
+
+/// The plaintexts of the pinned v1 fixtures (the same generator that made them).
+fn v1_fixture_plain(big: bool) -> Vec<u8> {
+    if big {
+        (0..4_000u64)
+            .flat_map(|i| {
+                format!(
+                    "blob {:016x} pack {:08x} offset {} len {}\n",
+                    i * 0x9e37_79b9,
+                    (i * 2_654_435_761) % 0xffff_ffff,
+                    i * 4096,
+                    4096 + i % 977
+                )
+                .into_bytes()
+            })
+            .collect()
+    } else {
+        br#"{"v":1,"packs":["0f1e2d3c"],"blobs":[[0,0,4096]]}"#.repeat(40)
+    }
+}
+
+#[test]
+fn seal_contract_objects_sealed_before_it_still_open() -> Result<()> {
+    // Objects sealed by seal_extension BEFORE the contract (cocalc/extension-seal@7d818a9, zstd level 3 through
+    // copy_encode), pinned as fixtures under a fixed key, open with the contract's opener.
+    let repo = fixed_key_repo()?;
+    for (name, big) in [("v1-small", false), ("v1-big", true)] {
+        let sealed = fs::read(format!("tests/fixtures/sbcloud-extension/{name}.sealed"))?;
+        assert_eq!(repo.open_extension("loc", &sealed, 16 << 20)?, v1_fixture_plain(big), "{name}");
+    }
+    // What that sealer wrote, shown on its own code path (zstd level 3, streamed, size unknown): one frame whose
+    // window is at most 2^21 (level 3's), under the contract's 2^23, for a small object and a 16 MiB one.
+    for plain in [v1_fixture_plain(false), noise(16 << 20, 11)] {
+        let mut z = Vec::new();
+        zstd::stream::copy_encode(&plain[..], &mut z, 3)?;
+        assert_eq!(&z[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+        let fhd = z[4];
+        assert_eq!(fhd & 0x03, 0, "no dictionary id");
+        let window_log = if fhd & 0x20 != 0 {
+            // (single segment: the window is the content size, given in the header)
+            let fcs = match fhd >> 6 {
+                0 => u64::from(z[5]),
+                1 => u64::from(u16::from_le_bytes([z[5], z[6]])) + 256,
+                2 => u64::from(u32::from_le_bytes(z[5..9].try_into()?)),
+                _ => u64::from_le_bytes(z[5..13].try_into()?),
+            };
+            64 - fcs.max(1).leading_zeros()
+        } else {
+            let wd = z[5];
+            let exp = 10 + u32::from(wd >> 3);
+            exp + u32::from(wd & 7 != 0)
+        };
+        assert!(window_log <= 21, "window 2^{window_log} for {} bytes", plain.len());
+    }
+    Ok(())
+}
