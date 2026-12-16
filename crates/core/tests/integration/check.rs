@@ -205,3 +205,111 @@ fn verify_snapshot_checks_one_snapshot_and_only_its_packs() -> Result<()> {
     );
     Ok(())
 }
+
+/// The files directly in a local repository's `dir` (index/ is flat) or in its fan-out subdirectories (data/).
+fn files_in(
+    repo_dir: &std::path::Path,
+    dir: &str,
+) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    for e in std::fs::read_dir(repo_dir.join(dir)).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            for f in std::fs::read_dir(&p).unwrap() {
+                _ = out.insert(f.unwrap().path());
+            }
+        } else {
+            _ = out.insert(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn an_only_add_repair_indexes_unindexed_packs_and_never_rewrites_or_deletes_an_index_file()
+-> Result<()> {
+    use rustic_core::{
+        BackupOptions, ConfigOptions, Credentials, KeyOptions, PathList, RepairIndexOptions,
+        Repository, RepositoryBackends, RepositoryOptions, repofile::SnapshotFile,
+    };
+    use std::sync::Arc;
+
+    let repo_dir = tempdir()?;
+    let source = tempdir()?;
+    let open = || -> Result<Repository<rustic_core::OpenStatus>> {
+        let be = rustic_backend::LocalBackend::new(repo_dir.path().to_str().unwrap(), None)?;
+        let be = RepositoryBackends::new(Arc::new(be), None);
+        Ok(
+            Repository::new(&RepositoryOptions::default().no_cache(true), &be)?
+                .open(&Credentials::password("test"))?,
+        )
+    };
+    {
+        let be = rustic_backend::LocalBackend::new(repo_dir.path().to_str().unwrap(), None)?;
+        let be = RepositoryBackends::new(Arc::new(be), None);
+        _ = Repository::new(&RepositoryOptions::default().no_cache(true), &be)?.init(
+            &Credentials::password("test"),
+            &KeyOptions::default(),
+            &ConfigOptions::default(),
+        )?;
+    }
+    let backup = || -> Result<SnapshotFile> {
+        Ok(open()?.to_indexed_ids()?.backup(
+            &BackupOptions::default().no_scan(true),
+            &PathList::from_iter([source.path()]),
+            SnapshotFile::default(),
+        )?)
+    };
+    // (a first backup, kept as it is; then a second whose index file is removed, as an interrupted push leaves its
+    //  packs with no index; then one of the first backup's packs is removed, so the first index names a missing pack)
+    std::fs::write(source.path().join("one"), vec![7; 10_000])?;
+    let _ = backup()?;
+    let index1 = files_in(repo_dir.path(), "index");
+    let packs1 = files_in(repo_dir.path(), "data");
+    std::fs::write(
+        source.path().join("two"),
+        (0..30_000u32)
+            .map(|i| (i * 31 % 251) as u8)
+            .collect::<Vec<_>>(),
+    )?;
+    let second = backup()?;
+    for f in files_in(repo_dir.path(), "index").difference(&index1) {
+        std::fs::remove_file(f)?;
+    }
+    let unindexed: Vec<_> = files_in(repo_dir.path(), "data")
+        .difference(&packs1)
+        .cloned()
+        .collect();
+    assert!(!unindexed.is_empty(), "the second backup wrote no pack");
+    std::fs::remove_file(packs1.iter().next().unwrap())?;
+    let before: Vec<_> = index1
+        .iter()
+        .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+        .collect();
+
+    open()?.repair_index(&RepairIndexOptions::default().only_add(true), false)?;
+
+    // (every index file there before is still there, byte for byte: none rewritten, none deleted)
+    for (p, bytes) in &before {
+        assert_eq!(
+            &std::fs::read(p)?,
+            bytes,
+            "{} was rewritten or removed",
+            p.display()
+        );
+    }
+    // (one new index file, which names the unindexed packs: the second backup's blobs are found again)
+    let added: Vec<_> = files_in(repo_dir.path(), "index")
+        .difference(&index1)
+        .cloned()
+        .collect();
+    assert_eq!(added.len(), 1, "only-add wrote {} index files", added.len());
+    let v = open()?.verify_snapshot(second.tree, false)?;
+    assert!(
+        !v.problems.iter().any(|p| p.contains("not in the index")),
+        "a blob of the unindexed packs is still unindexed: {v:?}"
+    );
+    // (its only problem is the pack removed on purpose, still named by the untouched first index)
+    assert!(v.problems.iter().all(|p| p.contains("is missing")), "{v:?}");
+    Ok(())
+}
