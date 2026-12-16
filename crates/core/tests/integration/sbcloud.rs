@@ -1404,3 +1404,44 @@ fn index_levels_open_from_exact_ids_and_answer_tree_questions_alike() -> Result<
     );
     Ok(())
 }
+
+#[rstest]
+fn extension_objects_seal_and_open_with_their_own_key_only(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let repo = set_up_repo?;
+    let plain = br#"{"v":1,"packs":[],"blobs":[]}"#.repeat(50);
+    let sealed = repo.seal_extension("locator", &plain)?;
+    assert_ne!(&sealed[..], &plain[..]);
+    assert_eq!(repo.open_extension("locator", &sealed, 1 << 20)?, plain);
+    // (a flipped byte fails the MAC: an error, never other bytes)
+    let mut bad = sealed.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 1;
+    assert!(repo.open_extension("locator", &bad, 1 << 20).is_err());
+    // (another context, or another repository's key, can't open it)
+    assert!(repo.open_extension("other", &sealed, 1 << 20).is_err());
+    let other = super::set_up_repo()?;
+    assert!(other.open_extension("locator", &sealed, 1 << 20).is_err());
+    // (a bound smaller than its contents is an error, not an allocation)
+    assert!(repo.open_extension("locator", &sealed, 10).is_err());
+    Ok(())
+}
+
+#[rstest]
+fn extension_names_are_keyed_hashes(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let repo = set_up_repo?;
+    let id = [7u8; 32];
+    let a = repo.extension_mac("locator", &id);
+    // (deterministic for a repository and context)
+    assert_eq!(a, repo.extension_mac("locator", &id));
+    // (another context, another id, another repository's key: other names)
+    assert_ne!(a, repo.extension_mac("other", &id));
+    assert_ne!(a, repo.extension_mac("locator", &[8u8; 32]));
+    let other = super::set_up_repo()?;
+    assert_ne!(a, other.extension_mac("locator", &id));
+    // (and not the id itself, nor its plain SHA-256)
+    assert_ne!(&a[..], &id[..]);
+    assert_ne!(&a[..], &<sha2::Sha256 as sha2::Digest>::digest(id)[..]);
+    Ok(())
+}
