@@ -65,7 +65,7 @@ use crate::{
     repofile::{
         ConfigFile, KeyId, PathList, RepoFile, RepoId, SnapshotFile, SnapshotSummary, Tree,
         configfile::ConfigId,
-        keyfile::{MasterKey, find_key_in_backend},
+        keyfile::{MasterKey, find_keys_in_backend, no_key_for_password},
         snapshotfile::SnapshotId,
     },
     repository::{
@@ -413,19 +413,6 @@ impl<S> Repository<S> {
             }
         }
 
-        let (key, key_id) = match credentials {
-            Credentials::Password(password) => {
-                let (key, key_id) = if use_hot {
-                    find_key_in_backend(&self.be, &password, None)?
-                } else {
-                    find_key_in_backend(&self.be_cold, &password, None)?
-                };
-                info!("repository {}: password is correct.", self.name);
-                (key, Some(key_id))
-            }
-            Credentials::Masterkey(key) => (key.key(), None),
-        };
-
         // Initialize a new repository with given credentials and options.
         let be = if use_hot {
             self.be.clone()
@@ -434,8 +421,46 @@ impl<S> Repository<S> {
             self.warm_up_wait(std::iter::once(config_id))?;
             self.be_cold.clone()
         };
-        let dbe = DecryptBackend::new(be, key);
-        let mut config: ConfigFile = dbe.get_file(&config_id)?;
+
+        // sb cloud: the key is the one whose master key decrypts the config. A repository can hold another key the
+        // password also opens, wrapping a master key nothing was encrypted with for the config (two inits at once
+        // each wrote one); taking the first key the password opens would then fail on the config, or not, by listing
+        // order. Every key the password opens is tried, in listing order, until one decrypts the config.
+        let (key, key_id, mut config): (Key, Option<KeyId>, ConfigFile) = match credentials {
+            Credentials::Password(password) => {
+                let candidates = if use_hot {
+                    find_keys_in_backend(&self.be, &password)?
+                } else {
+                    find_keys_in_backend(&self.be_cold, &password)?
+                };
+                let mut first_err = None;
+                let mut found = None;
+                for (key, key_id) in candidates {
+                    match DecryptBackend::new(be.clone(), key).get_file::<ConfigFile>(&config_id) {
+                        Ok(config) => {
+                            found = Some((key, Some(key_id), config));
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = first_err.get_or_insert(e);
+                        }
+                    }
+                }
+                match (found, first_err) {
+                    (Some(f), _) => f,
+                    (None, Some(e)) => return Err(e),
+                    (None, None) => return Err(no_key_for_password()),
+                }
+            }
+            Credentials::Masterkey(key) => {
+                let key = key.key();
+                let config: ConfigFile = DecryptBackend::new(be.clone(), key).get_file(&config_id)?;
+                (key, None, config)
+            }
+        };
+        if key_id.is_some() {
+            info!("repository {}: password is correct.", self.name);
+        }
         if !use_hot && self.be_hot.is_some() {
             config.is_hot = Some(true);
         }

@@ -64,3 +64,37 @@ fn test_key_commands(set_up_repo: Result<RepoOpen>) -> Result<()> {
 
     Ok(())
 }
+
+/// `sb cloud`: a repository holding a second key the password also opens, one wrapping another master key (two inits
+/// at once on a new repository each wrote a key, and the config of one of them won), opens with the key the config was
+/// sealed with, whichever key is listed first.
+#[test]
+fn a_stray_key_the_password_opens_never_decides_the_master_key() -> Result<()> {
+    use std::sync::Arc;
+
+    use rustic_core::{
+        ConfigOptions, FileType, Id, ReadBackend, Repository, RepositoryBackends, RepositoryOptions, WriteBackend,
+    };
+    use rustic_testing::backend::in_memory_backend::InMemoryBackend;
+
+    let pw = Credentials::password("same-password");
+    // (two repositories with the same password: their keys wrap different master keys)
+    let ours = Arc::new(InMemoryBackend::new());
+    let theirs = Arc::new(InMemoryBackend::new());
+    let opts = RepositoryOptions::default();
+    let mine = Repository::new(&opts, &RepositoryBackends::new(ours.clone(), None))?
+        .init(&pw, &KeyOptions::default(), &ConfigOptions::default())?;
+    let config_id = *mine.config().id;
+    let _ = Repository::new(&opts, &RepositoryBackends::new(theirs.clone(), None))?
+        .init(&pw, &KeyOptions::default(), &ConfigOptions::default())?;
+    let stray = theirs.read_full(FileType::Key, &theirs.list(FileType::Key)?[0])?;
+    // (the stray key listed first, then last: neither order may change which master key opens the repository)
+    for name in ["00", "ff"] {
+        let id: Id = name.repeat(32).parse()?;
+        ours.write_bytes(FileType::Key, &id, false, stray.clone().into())?;
+        let repo = Repository::new(&opts, &RepositoryBackends::new(ours.clone(), None))?.open(&pw)?;
+        assert_eq!(*repo.config().id, config_id, "stray key named {name}..");
+        ours.remove(FileType::Key, &id, false)?;
+    }
+    Ok(())
+}

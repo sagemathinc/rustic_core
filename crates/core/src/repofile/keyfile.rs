@@ -410,6 +410,32 @@ pub(crate) fn key_from_backend<B: ReadBackend>(
     KeyFile::from_backend(be, id)?.key_from_password(passwd)
 }
 
+/// `sb cloud`: every key the password opens, in listing order (a key file the password doesn't open is skipped). Empty
+/// when none does.
+///
+/// # Errors
+///
+/// * If listing the key files fails, or reading one fails other than by a wrong password
+pub(crate) fn find_keys_in_backend<B: ReadBackend>(be: &B, passwd: &impl AsRef<[u8]>) -> RusticResult<Vec<(Key, KeyId)>> {
+    let mut keys = Vec::new();
+    for id in be.list(FileType::Key)? {
+        match key_from_backend(be, &id.into(), passwd) {
+            Ok(key) => keys.push((key, KeyId(id))),
+            Err(err) if err.is_code("C001") => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(keys)
+}
+
+/// The error for a password that opens no key file (as [`find_key_in_backend`] gives it).
+pub(crate) fn no_key_for_password() -> Box<RusticError> {
+    RusticError::new(
+        ErrorKind::Credentials,
+        "The password that has been entered, seems to be incorrect. No suitable key found for the given password. Please check your password and try again.",
+    ).attach_error_code("C002")
+}
+
 /// Find a [`KeyFile`] in the backend that fits to the given password and return the contained key.
 /// If a key hint is given, only this key is tested.
 /// This is recommended for a large number of keys.
@@ -427,6 +453,7 @@ pub(crate) fn key_from_backend<B: ReadBackend>(
 /// # Returns
 ///
 /// The found key
+#[allow(dead_code)] // (open uses find_keys_in_backend; kept for upstream)
 pub(crate) fn find_key_in_backend<B: ReadBackend>(
     be: &B,
     passwd: &impl AsRef<[u8]>,
