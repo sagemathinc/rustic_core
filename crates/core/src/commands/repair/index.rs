@@ -24,6 +24,12 @@ pub struct RepairIndexOptions {
     /// Read all data packs, i.e. completely re-create the index
     #[cfg_attr(feature = "clap", clap(long))]
     pub read_all: bool,
+
+    /// Only add: index the packs that no index file names, in a new index file, and never rewrite or delete an
+    /// existing index file (for storage where written objects can't be changed or removed, such as a locked bucket).
+    /// Index entries for missing packs, or with a wrong size, are left as they are.
+    #[cfg_attr(feature = "clap", clap(long, conflicts_with = "read_all"))]
+    pub only_add: bool,
 }
 
 /// Runs the `repair index` command
@@ -55,6 +61,11 @@ pub(crate) fn repair_index<S: Open>(
     let p = repo.progress_counter("reading index...");
     for index in be.stream_all::<IndexFile>(&p)? {
         let (index_id, index) = index?;
+        if opts.only_add {
+            // (its packs are indexed: only the rest are read below, and this file is never touched)
+            checker.forget_indexed(&index);
+            continue;
+        }
         let (new_index, changed) = checker.check_pack(index, opts.read_all);
         match (changed, dry_run) {
             (true, true) => info!("would have modified index file {index_id}"),
@@ -168,6 +179,17 @@ impl PackChecker {
             }
         }
         (new_index, changed)
+    }
+
+    /// The packs `indexfile` names, as indexed: not read again (only-add repair).
+    fn forget_indexed(&mut self, indexfile: &IndexFile) {
+        for p in indexfile
+            .packs
+            .iter()
+            .chain(indexfile.packs_to_delete.iter())
+        {
+            _ = self.packs.remove(&p.id);
+        }
     }
 
     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32)> {
