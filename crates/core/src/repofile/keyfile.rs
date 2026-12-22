@@ -791,8 +791,9 @@ mod tests {
         files.push(key_file("right", 5));
         assert!(search(&limits, &files).is_err_and(|err| not_tried(1)(&err)));
         // one with too much for what is left is passed over, not the end: a cheaper one after it is tried
-        files.splice(14..16, [wrong(4), wrong(5), key_file("right", 4)]);
-        assert_eq!(search(&limits, &files), Ok(16));
+        // (15 1/2 of 16 are used up: another whole one doesn't fit, another half does)
+        files.splice(15..16, [wrong(4), wrong(5), key_file("right", 4)]);
+        assert_eq!(search(&limits, &files), Ok(17));
         // a tiny N doesn't make one cheaper than N = 16 (2^14 of work)
         let mut files: Vec<_> = (0..32).map(|_| wrong(1)).collect();
         files.push(key_file("right", 1));

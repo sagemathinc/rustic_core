@@ -285,9 +285,17 @@ fn a_good_key_opens_after_unreadable_ones() -> Result<()> {
     // (it fails later: three more)
     assert_eq!(failing(2)?.1, [0, 1, 2, 3, 4, 5, 6]);
 
+    // only failed reads in a row count: with one that works among them, the config isn't looked for again
+    let be = be()?.unreadable_keys([0, 1, 3, 4]);
+    *be.finds.lock().unwrap() = Some(1);
+    assert_eq!(open(be)?.0, Ok(7));
+
     // none can be read: the storage's error itself, and nothing about the password
     let (text, wrong_password) = open(TestBackend::new(config(), [key()])?.unreadable_keys([0]))?.0.unwrap_err();
     assert!(!wrong_password && text.contains("the storage failed") && !text.contains("password"), "{text}");
+    // (listed after one that is no key file: what it says of the storage is what the error quotes)
+    let (text, _) = open(TestBackend::new(config(), [NOT_A_KEY.to_vec(), key()])?.unreadable_keys([1]))?.0.unwrap_err();
+    assert!(text.contains("the storage failed") && !text.contains("Couldn't deserialize"), "{text}");
     Ok(())
 }
 
@@ -327,7 +335,8 @@ fn a_key_file_of_another_size_is_not_read(#[case] other: Vec<u8>, #[case] says: 
 #[case::excessive_scrypt(vec![key_with("p", 1 << 20)], &["1 key file(s) that can't be read or used", "supported limits"], false)]
 // (scrypt reads the salt once for each block it makes: a long one is work that N, r and p don't show)
 #[case::long_salt(vec![key_with("salt", "A".repeat(176))], &["1 key file(s) that can't be read or used", "too long"], false)]
-#[case::longest_salt(vec![key_with("salt", "A".repeat(168))], &[], true)]
+// (128 bytes)
+#[case::longest_salt(vec![key_with("salt", "A".repeat(171) + "=")], &[], true)]
 // what the error says when no key opens the repository: a wrong password only if nothing else is wrong
 fn an_open_that_fails_says_why(#[case] keys: Vec<Vec<u8>>, #[case] says: &[&str], #[case] password: bool) -> Result<()> {
     let be = TestBackend::new(vec![7; 200], keys)?;
