@@ -432,12 +432,10 @@ pub(crate) fn key_from_backend<B: ReadBackend>(
 
 /// `sb cloud`: the limits of [`find_key_for`].
 struct Limits {
-    /// A key file that asks for more `scrypt` work than this is tried after the others
+    /// A key file that asks for more `scrypt` work than this is a costly one: it is tried after the others
     ordinary_work: u128,
-    /// The most `scrypt` work over all key files
-    total_work: u128,
-    /// The most key files read
-    files: usize,
+    /// The most `scrypt` work over all costly key files. There is no limit over the ordinary ones: every one is tried
+    costly_work: u128,
     /// The largest key file read, in bytes
     file_size: u32,
     /// The longest salt used, in bytes: `scrypt` reads it again and again, which its work doesn't count
@@ -447,13 +445,14 @@ struct Limits {
     failed_reads: usize,
 }
 
-/// Key files created by rustic have less than 1 KiB, a salt of 64 bytes and ask for `2^27` of work; those created by
-/// restic are alike, and may ask for up to about twice that. In all, an open does the work of 64 as rustic creates them,
-/// about 20 seconds. The limit on files is far above that, or cheap ones could use it up.
+/// Key files created by rustic have less than 1 KiB, a salt of 64 bytes and ask for `2^27` of work, about a third of a
+/// second. Those created by restic are alike, but ask for what takes it half a second where it runs: up to about twice
+/// that has been seen. Ordinary is four times rustic's, so all of these are tried, however many there are: key files added
+/// by someone else can make an open slow, but not refuse the right password. The costly ones together get the work of two
+/// that ask for the most one may.
 const LIMITS: Limits = Limits {
-    ordinary_work: 1 << 27,
-    total_work: 2 * constants::MAX_SCRYPT_WORK,
-    files: 1024,
+    ordinary_work: 1 << 29,
+    costly_work: 2 * constants::MAX_SCRYPT_WORK,
     file_size: 64 * 1024,
     salt: 128,
     failed_reads: 3,
@@ -462,7 +461,6 @@ const LIMITS: Limits = Limits {
 /// `sb cloud`: what [`find_key_for`] found out about the key files that didn't open the repository.
 #[derive(Default)]
 struct KeySearch {
-    work: u128,
     /// The password opens them, but their key doesn't fit
     opened: usize,
     not_opened: usize,
@@ -480,21 +478,14 @@ impl KeySearch {
         let _ = self.file_error.get_or_insert(err);
     }
 
-    /// The key of `file` and what `fits` returned, if the password opens it, it fits and there is work left for it.
+    /// The key of `file` and what `fits` returned, if the password opens it and it fits.
     fn try_file<T>(
         &mut self,
         id: KeyId,
         file: &KeyFile,
         passwd: &impl AsRef<[u8]>,
-        limits: &Limits,
         fits: &mut impl FnMut(Key) -> RusticResult<Option<T>>,
     ) -> RusticResult<Option<(Key, KeyId, T)>> {
-        let work = self.work + file.counted_work();
-        if work > limits.total_work {
-            self.not_tried += 1;
-            return Ok(None); // (a cheaper one can still be tried)
-        }
-        self.work = work;
         match file.key_from_password(passwd) {
             Ok(key) => {
                 if let Some(found) = fits(key)? {
@@ -544,8 +535,7 @@ impl KeySearch {
 /// over: it doesn't stop another one from opening the repository.
 ///
 /// Whoever can add files to the storage can add key files. One whose content doesn't hash to its name is passed over
-/// before any `scrypt` work, one whose parameters aren't allowed counts for none, and costly ones can't use up the work the
-/// ordinary ones need.
+/// before any `scrypt` work, one whose parameters aren't allowed costs none, and only costly ones can be left untried.
 ///
 /// `fits` gives `None` for a key that doesn't fit, and an error for what no other key would change.
 ///
@@ -574,7 +564,10 @@ fn find_key_within<B: ReadBackend, T>(
     let files = be.list_with_size(FileType::Key)?;
     let mut search = KeySearch::default();
     let mut costly = Vec::new();
-    let (mut reads, mut failed_reads, mut storage_fails) = (0, 0, false);
+    // (each asks for more than the ordinary work, so no more of them than this can be tried: no more are kept in memory)
+    let most_costly = usize::try_from(limits.costly_work / limits.ordinary_work).unwrap_or(usize::MAX);
+    let (mut failed_reads, mut storage_fails) = (0, false);
+    let (mut work, mut slow) = (0, false);
     for (n, (id, size)) in files.iter().enumerate() {
         let key_id = KeyId(*id);
         if *size == 0 || *size > limits.file_size {
@@ -591,11 +584,10 @@ fn find_key_within<B: ReadBackend, T>(
             failed_reads = 0;
             storage_fails = !be.list(FileType::Config).is_ok_and(|ids| !ids.is_empty());
         }
-        if storage_fails || reads == limits.files {
+        if storage_fails {
             search.not_tried += files.len() - n;
             break;
         }
-        reads += 1;
         // (as many bytes as were listed: no more is held in memory, whatever is stored there)
         let data = match be.read_partial(FileType::Key, id, false, 0, *size) {
             Ok(data) => data,
@@ -638,14 +630,30 @@ fn find_key_within<B: ReadBackend, T>(
         if let Err(err) = params {
             search.unusable(&key_id, "its scrypt parameters aren't supported", err);
         } else if file.counted_work() > limits.ordinary_work {
-            costly.push((key_id, file));
-        } else if let Some(found) = search.try_file(key_id, &file, passwd, limits, &mut fits)? {
-            return Ok(found);
+            // (the cheapest ones are kept, in the order they are tried in)
+            let place = costly.partition_point(|(_, other): &(_, KeyFile)| other.counted_work() <= file.counted_work());
+            costly.insert(place, (key_id, file));
+            if costly.len() > most_costly {
+                let _ = costly.pop();
+                search.not_tried += 1;
+            }
+        } else {
+            if work > limits.costly_work && !slow {
+                slow = true;
+                warn!("the password opened none of the key files tried so far; there are {} in all, which can take long", files.len());
+            }
+            work += file.counted_work();
+            if let Some(found) = search.try_file(key_id, &file, passwd, &mut fits)? {
+                return Ok(found);
+            }
         }
     }
-    costly.sort_by_key(|(_, file)| file.counted_work());
+    let mut work = 0;
     for (key_id, file) in &costly {
-        if let Some(found) = search.try_file(*key_id, file, passwd, limits, &mut fits)? {
+        work += file.counted_work();
+        if work > limits.costly_work {
+            search.not_tried += 1; // (nor is any after it: they ask for as much or more)
+        } else if let Some(found) = search.try_file(*key_id, file, passwd, &mut fits)? {
             return Ok(found);
         }
     }
@@ -772,9 +780,9 @@ mod tests {
     }
 
     #[test]
-    fn the_work_over_all_key_files_is_limited_and_costly_ones_come_last() {
-        // (2^15 is ordinary; an open does 2^19 in all)
-        let limits = Limits { ordinary_work: 1 << 15, total_work: 1 << 19, files: 100, ..LIMITS };
+    fn costly_key_files_come_last_and_their_work_is_limited() {
+        // (2^15 is ordinary; costly ones may do 2^19 in all)
+        let limits = Limits { ordinary_work: 1 << 15, costly_work: 1 << 19, ..LIMITS };
         let wrong = |log_n| key_file("wrong", log_n);
         let not_tried = |n: usize| move |err: &String| err.contains(&format!("{n} key file(s) that were not tried"));
 
@@ -786,21 +794,62 @@ mod tests {
         assert_eq!(search(&limits, &[wrong(8), key_file("right", 8)]), Ok(1));
         let err = search(&limits, &[wrong(8), wrong(8), key_file("right", 8)]).unwrap_err();
         assert!(not_tried(1)(&err), "{err}");
-        // ordinary ones use the work up too
-        let mut files: Vec<_> = (0..16).map(|_| wrong(5)).collect();
+        // of more costly ones than can be tried the cheapest are kept, wherever they are listed
+        let mut files: Vec<_> = (0..20).map(|_| wrong(7)).collect();
+        files.push(key_file("right", 6));
+        assert_eq!(search(&limits, &files), Ok(20));
+        let err = search(&limits, &files[..20]).unwrap_err();
+        assert!(not_tried(16)(&err) && err.contains("4 key file(s) it doesn't open"), "{err}");
+        // what is refused, what is left untried and what doesn't open are told apart
+        let mut refused = wrong(5);
+        refused.r = 0;
+        let err = search(&limits, &[refused, wrong(5), wrong(9), wrong(9)]).unwrap_err();
+        for part in ["2 key file(s) it doesn't open", "1 key file(s) that can't be read or used", "1 key file(s) that were not tried"] {
+            assert!(err.contains(part), "no `{part}` in {err}");
+        }
+    }
+
+    #[test]
+    // (someone else's keys, or planted ones: they only take time)
+    fn ordinary_key_files_are_all_tried() {
+        // more work than all costly ones may do, and a wrong password is one still
+        let limits = Limits { ordinary_work: 1 << 15, costly_work: 1 << 16, ..LIMITS };
+        let mut files: Vec<_> = (0..40).map(|_| key_file("wrong", 5)).collect();
+        let err = search(&limits, &files).unwrap_err();
+        assert!(err.contains("password that has been entered") && !err.contains("not tried"), "{err}");
         files.push(key_file("right", 5));
-        assert!(search(&limits, &files).is_err_and(|err| not_tried(1)(&err)));
-        // one with too much for what is left is passed over, not the end: a cheaper one after it is tried
-        // (15 1/2 of 16 are used up: another whole one doesn't fit, another half does)
-        files.splice(15..16, [wrong(4), wrong(5), key_file("right", 4)]);
-        assert_eq!(search(&limits, &files), Ok(17));
-        // a tiny N doesn't make one cheaper than N = 16 (2^14 of work)
-        let mut files: Vec<_> = (0..32).map(|_| wrong(1)).collect();
-        files.push(key_file("right", 1));
-        assert!(search(&limits, &files).is_err_and(|err| not_tried(1)(&err)));
-        // the number of files read is limited
-        let few = Limits { files: 2, ..limits };
-        assert_eq!(search(&few, &[wrong(5), key_file("right", 5)]), Ok(1));
-        assert!(search(&few, &[wrong(5), wrong(5), key_file("right", 5)]).is_err_and(|err| not_tried(1)(&err)));
+        assert_eq!(search(&limits, &files), Ok(40));
+
+        // and any number of them, or of files that are no key files
+        let cheap = serde_json::to_vec(&key_file("wrong", 1)).unwrap();
+        let mut keys = Keys::default();
+        for n in 0..3000 {
+            let data = [if n % 2 == 0 { cheap.clone() } else { b"{}".to_vec() }, vec![b' '; n]].concat();
+            let _ = keys.0.insert(hash(&data), data.into());
+        }
+        let mut right = serde_json::to_vec(&key_file("right", 5)).unwrap();
+        while !hash(&right).to_hex().starts_with("fff") {
+            right.push(b' ');
+        }
+        let id = hash(&right);
+        let _ = keys.0.insert(id, right.into());
+        assert!(keys.0.range(..id).count() > 2900);
+        let found = find_key_within(&LIMITS, &keys, &"right", |_| Ok(Some(())));
+        assert_eq!(*found.unwrap().1, id);
+    }
+
+    #[test]
+    fn the_key_files_of_rustic_and_restic_are_ordinary() -> RusticResult<()> {
+        let mut file = KeyFile::generate(Key::new(), &"test", None, None, false)?;
+        assert_eq!(file.counted_work() * 4, LIMITS.ordinary_work);
+        // (`restic key add` has been seen to use these with p up to 6)
+        (file.n, file.r, file.p) = (1 << 15, 8, 6);
+        assert!(file.counted_work() * 2 < LIMITS.ordinary_work);
+        // one that asks for the most is tried though another one does before it
+        assert_eq!(LIMITS.costly_work, 2 * constants::MAX_SCRYPT_WORK);
+        // a tiny N doesn't make one cheaper than N = 16
+        (file.n, file.r, file.p) = (2, 8, 1 << 17);
+        assert!(file.counted_work() > LIMITS.ordinary_work && file.scrypt_work() < LIMITS.ordinary_work);
+        Ok(())
     }
 }

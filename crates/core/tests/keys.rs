@@ -98,6 +98,8 @@ struct TestBackend {
     unreadable: Vec<(FileType, Id)>,
     /// The config can be found only this many times (None: always)
     finds: Mutex<Option<usize>>,
+    /// Afterwards listing it fails, or with this gives nothing
+    then_lists_none: bool,
     read: Mutex<Vec<(FileType, Id)>>,
 }
 
@@ -144,7 +146,13 @@ impl ReadBackend for TestBackend {
     }
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         if let (FileType::Config, Some(left)) = (tpe, self.finds.lock().unwrap().as_mut()) {
-            *left = left.checked_sub(1).ok_or_else(|| RusticError::new(ErrorKind::Backend, "the listing failed"))?;
+            let Some(one_less) = left.checked_sub(1) else {
+                if self.then_lists_none {
+                    return Ok(Vec::new());
+                }
+                return Err(RusticError::new(ErrorKind::Backend, "the listing failed"));
+            };
+            *left = one_less;
         }
         let mut list = self.be.list_with_size(tpe)?;
         list.sort_unstable();
@@ -253,6 +261,7 @@ const NOT_A_KEY: &[u8] = b"not a key file";
 #[rstest]
 #[case::not_json(NOT_A_KEY.to_vec())]
 #[case::damaged_data(fixture("key-failing"))]
+#[case::too_little_data(key_with("data", "AAAA"))]
 #[case::excessive_scrypt(key_with("N", 1_u32 << 31))]
 #[case::another_password(other_key())]
 #[case::another_master_key(stray_key())]
@@ -284,6 +293,12 @@ fn a_good_key_opens_after_unreadable_ones() -> Result<()> {
     assert_eq!(read, [0, 1, 2, 3]);
     // (it fails later: three more)
     assert_eq!(failing(2)?.1, [0, 1, 2, 3, 4, 5, 6]);
+
+    // (the same when the config is no longer listed)
+    let mut be2 = be()?.unreadable_keys(1..8);
+    be2.then_lists_none = true;
+    *be2.finds.lock().unwrap() = Some(1);
+    assert_eq!(open(be2)?.1, [0, 1, 2, 3]);
 
     // only failed reads in a row count: with one that works among them, the config isn't looked for again
     let be = be()?.unreadable_keys([0, 1, 3, 4]);
