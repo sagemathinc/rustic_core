@@ -425,8 +425,14 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
                         extents.seed(open, node.content.as_deref(), seed.ticket());
                         drop(seed);
                     }
-                    let size = node.meta.size;
-                    p.inc(size);
+                    p.inc(node.meta.size);
+                    // (only a file's bytes count as processed, as for an entry that
+                    //  isn't matched: a link's size is the length of its target)
+                    let size = if node.node_type == NodeType::File {
+                        node.meta.size
+                    } else {
+                        0
+                    };
                     (node, size)
                 } else if node.node_type == NodeType::File {
                     let claim = self
@@ -454,11 +460,16 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
                         }
                         Claim::Read => self.read_file(&path, open, node, &turn, p)?,
                         Claim::Own(owned) => {
+                            // (content of another size than the stat's isn't what the
+                            //  other paths of this inode were matched on: not shared,
+                            //  so each reads the file and records what it read)
+                            let stat_size = node.meta.size;
                             let result = self.read_file(&path, open, node, &turn, p);
                             owned.finish(
                                 result
                                     .as_ref()
                                     .ok()
+                                    .filter(|(_, size)| *size == stat_size)
                                     .and_then(|(node, _)| node.content.as_ref()),
                             );
                             result?
@@ -614,6 +625,10 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
 
         let mut node = node;
         node.content = Some(content);
+        // The size the entry records is its content's, not the stat's: a file
+        // that grew or shrank since the stat would otherwise be recorded with
+        // a length its content doesn't have.
+        node.meta.size = filesize;
         Ok((node, filesize))
     }
 

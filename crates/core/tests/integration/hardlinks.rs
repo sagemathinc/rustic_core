@@ -38,6 +38,8 @@ struct Path {
     mtime: Option<i64>,
     ctime: Option<i64>,
     bytes: Vec<u8>,
+    /// The size the stat reports, if the file changed size before the read.
+    stat_size: Option<u64>,
     /// Sleep this long in open, so other paths reach the archiver meanwhile.
     delay_ms: u64,
 }
@@ -51,6 +53,7 @@ fn path(name: &'static str, inode: u64, links: u64, bytes: &[u8]) -> Path {
         mtime: Some(1_600_000_000),
         ctime: Some(1_600_000_000),
         bytes: bytes.to_vec(),
+        stat_size: None,
         delay_ms: 0,
     }
 }
@@ -62,6 +65,10 @@ impl Path {
     }
     fn device(mut self, device: u64) -> Self {
         self.device = device;
+        self
+    }
+    fn stat_size(mut self, size: u64) -> Self {
+        self.stat_size = Some(size);
         self
     }
     fn slow(mut self) -> Self {
@@ -165,7 +172,7 @@ impl ReadSource for Source {
                         p.name.as_ref(),
                         NodeType::File,
                         Metadata {
-                            size: p.bytes.len() as u64,
+                            size: p.stat_size.unwrap_or(p.bytes.len() as u64),
                             links: p.links,
                             inode: p.inode,
                             device_id: p.device,
@@ -555,3 +562,69 @@ fn a_weak_parent_match_does_not_vouch_for_new_paths(
 
 const T0: i64 = 1_600_000_000;
 const T1: i64 = 1_600_000_100;
+
+/// A file that grew, shrank or was emptied between the stat and the read is
+/// recorded at the size of the content that was read, and counted so, with and
+/// without the hard-link cache; and the other path of its inode reads the file
+/// itself instead of taking content of a size it wasn't matched on.
+#[rstest]
+#[case::grew(5, 300_000)]
+#[case::shrank(300_000, 5)]
+#[case::emptied(300_000, 0)]
+#[case::filled(0, 300_000)]
+#[case::unchanged(300_000, 300_000)]
+fn a_file_is_recorded_at_the_size_that_was_read(
+    #[case] stat: u64,
+    #[case] read: usize,
+    #[values(false, true)] reuse: bool,
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let bytes = noise(read);
+    let source = Source::new(vec![
+        path("a", 7, 2, &bytes).stat_size(stat).slow(),
+        path("b", 7, 2, &bytes).stat_size(stat),
+        path("other", 8, 1, b"other"),
+    ]);
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let (repo, run) = archive(repo, &source, reuse, None, ParentOptions::default())?;
+    let node = repo.node_from_snapshot_and_path(&run.snapshot, "test")?;
+    let sizes: BTreeMap<String, u64> = repo
+        .ls(&node, &LsOptions::default())?
+        .map(|item| {
+            let (path, node) = item.unwrap();
+            (path.display().to_string(), node.meta.size)
+        })
+        .collect();
+    assert_eq!(sizes["a"], read as u64);
+    assert_eq!(sizes["b"], read as u64);
+    assert_eq!(id_of(&run, "a"), id_of(&run, "b"));
+    let summary = run.snapshot.summary.unwrap();
+    assert_eq!(summary.total_bytes_processed, 2 * read as u64 + 5);
+    let shared = reuse && stat == read as u64;
+    assert_eq!(run.opens, if shared { 2 } else { 3 });
+    Ok(())
+}
+
+/// The bytes processed are the files' alone: a symlink counts nothing, whether
+/// it is new or matched its parent.
+#[cfg(unix)]
+#[rstest]
+fn a_symlink_counts_no_bytes_new_or_unchanged(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("file"), b"12345")?;
+    std::os::unix::fs::symlink("a/target/of/25/characters", dir.path().join("link"))?;
+    let source = rustic_core::PathList::from_iter(Some(dir.path().to_path_buf()));
+    let mut repo = set_up_repo?.to_indexed_ids()?;
+    let mut unmodified = Vec::new();
+    for _ in 0..2 {
+        let snapshot = repo.backup(&BackupOptions::default(), &source, SnapshotFile::default())?;
+        let summary = snapshot.summary.unwrap();
+        assert_eq!(summary.total_files_processed, 2);
+        assert_eq!(summary.total_bytes_processed, 5);
+        unmodified.push(summary.files_unmodified);
+        repo = repo.drop_index().to_indexed_ids()?;
+    }
+    // (the second run matched the link, so it is the matched case that counted)
+    assert!(unmodified[0] == 0 && unmodified[1] >= 1, "{unmodified:?}");
+    Ok(())
+}
