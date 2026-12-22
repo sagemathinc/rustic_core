@@ -143,7 +143,8 @@ impl KeyFile {
 
     /// The `scrypt` parameters, checked: no memory is allocated and no work done
     fn kdf_params(&self) -> RusticResult<Params> {
-        // scrypt allocates `128 * r * (N + p + 1)` bytes and its runtime grows with `128 * r * N * p`
+        // scrypt allocates `128 * r * (N + p + 1)` bytes and its runtime grows with `128 * r * N * p`. (This limits what
+        // one key file may ask for at all; what a search counts and adds up is `counted_work`)
         let (n, r, p) = (u128::from(self.n), u128::from(self.r), u128::from(self.p));
         if n == 0
             || self.scrypt_memory() > constants::MAX_SCRYPT_MEMORY
@@ -466,7 +467,7 @@ struct Limits {
 /// [`constants::MAX_SCRYPT_MEMORY`] while it is tried.
 const LIMITS: Limits = Limits {
     ordinary_work: 1 << 29,
-    // (rustic's is `2^27` and 1 KiB)
+    // (rustic's is `2^27` and 2 KiB)
     ordinary_memory: 1 << 28,
     costly_work: 2 * constants::MAX_SCRYPT_WORK,
     costly_files: 64,
