@@ -419,20 +419,105 @@ pub(crate) fn key_from_backend<B: ReadBackend>(
     KeyFile::from_backend(be, id)?.key_from_password(passwd)
 }
 
-/// `sb cloud`: the most key files [`find_key_for`] tries.
-const MAX_KEYS_TRIED: usize = 64;
+/// `sb cloud`: a key file that asks for more `scrypt` work than this is tried by [`find_key_for`] after the others. Ones
+/// created by rustic ask for `2^27`, by restic at most about `2^28`.
+const ORDINARY_SCRYPT_WORK: u128 = 1 << 28;
 
 /// `sb cloud`: the most `scrypt` work [`find_key_for`] does over all key files: that of 64 as rustic creates them,
-/// about 20 seconds.
+/// about 20 seconds. A count of files isn't limited: cheap ones could then use the limit up.
 const MAX_TOTAL_SCRYPT_WORK: u128 = 2 * constants::MAX_SCRYPT_WORK;
 
-/// `sb cloud`: [`find_key_for`] stops when it can't read this many key files in a row: it's likely the storage that
-/// fails, and each read has used up its retries.
+/// `sb cloud`: [`find_key_for`] stops reading when it can't read this many key files in a row: it's likely the storage
+/// that fails, and each read has used up its retries.
 const MAX_FAILED_READS: usize = 3;
 
-/// `sb cloud`: the first key, in listing order, that the password opens and that `fits`, with what `fits` returned.
-/// The key files after it aren't read. One that can't be read or used, or whose key doesn't fit, is passed over: it
-/// doesn't stop another one from opening the repository.
+/// `sb cloud`: what [`find_key_for`] found out about the key files that didn't open the repository.
+#[derive(Default)]
+struct KeySearch {
+    work: u128,
+    /// The password opens them, but their key doesn't fit
+    opened: usize,
+    not_opened: usize,
+    not_usable: usize,
+    not_tried: usize,
+    read_error: Option<Box<RusticError>>,
+    file_error: Option<Box<RusticError>>,
+}
+
+impl KeySearch {
+    fn unusable(&mut self, id: &KeyId, err: Box<RusticError>) {
+        warn!("key {id} can't be used: {}", err.display_log());
+        self.not_usable += 1;
+        let _ = self.file_error.get_or_insert(err);
+    }
+
+    /// The key of `file` and what `fits` returned, if the password opens it, it fits and there is work left for it.
+    fn try_file<T>(
+        &mut self,
+        id: KeyId,
+        file: &KeyFile,
+        passwd: &impl AsRef<[u8]>,
+        fits: &mut impl FnMut(Key) -> RusticResult<Option<T>>,
+    ) -> RusticResult<Option<(Key, KeyId, T)>> {
+        let cost = file.scrypt_work();
+        // (one over the limit for a single key file is refused by `kdf_key`, before any work)
+        if cost <= constants::MAX_SCRYPT_WORK {
+            if self.work + cost > MAX_TOTAL_SCRYPT_WORK {
+                self.not_tried += 1;
+                return Ok(None); // (a cheaper one can still be tried)
+            }
+            self.work += cost;
+        }
+        match file.key_from_password(passwd) {
+            Ok(key) => {
+                if let Some(found) = fits(key)? {
+                    return Ok(Some((key, id, found)));
+                }
+                self.opened += 1;
+            }
+            Err(err) if err.is_code("C001") => self.not_opened += 1,
+            Err(err) => self.unusable(&id, err),
+        }
+        Ok(None)
+    }
+
+    /// Why no key file opened the repository.
+    fn into_error(self) -> Box<RusticError> {
+        if self.opened + self.not_opened + self.not_tried == 0 && self.file_error.is_none() {
+            if let Some(err) = self.read_error {
+                return err; // (no key file could be read at all: this says nothing about the password)
+            }
+        }
+        if self.opened + self.not_usable + self.not_tried == 0 {
+            return no_key_for_password();
+        }
+        let reasons: Vec<_> = [
+            (self.not_opened, "key file(s) it doesn't open"),
+            (self.opened, "key file(s) it opens, but whose key doesn't decrypt the config file"),
+            (self.not_usable, "key file(s) that can't be read or used"),
+            (self.not_tried, "key file(s) that were not tried"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        let msg = "The repository couldn't be opened with the given password. It has {reasons}.";
+        // (a file that couldn't be read says more than one that was read and is no key file: it may be the right one)
+        match self.read_error.or(self.file_error) {
+            Some(err) => RusticError::with_source(ErrorKind::Key, msg, err),
+            None => RusticError::new(ErrorKind::Key, msg),
+        }
+        .attach_context("reasons", reasons.join(", "))
+    }
+}
+
+/// `sb cloud`: the first key that the password opens and that `fits`, with what `fits` returned. The key files are read
+/// and tried one at a time in listing order, but those that ask for more than the ordinary work after all others,
+/// cheapest first; once one fits, no other is read. One that can't be read or used, or whose key doesn't fit, is passed
+/// over: it doesn't stop another one from opening the repository.
+///
+/// Whoever can add files to the storage can add key files. One whose content doesn't hash to its name is passed over
+/// before any `scrypt` work, and costly ones can't use up the work the ordinary ones need.
 ///
 /// `fits` gives `None` for a key that doesn't fit, and an error for what no other key would change.
 ///
@@ -441,19 +526,20 @@ const MAX_FAILED_READS: usize = 3;
 /// * If listing the key files fails
 /// * If `fits` fails
 /// * If no key fits: `C002` when the password opened none and nothing else was wrong. Otherwise the error says all
-///   that was: keys that opened but didn't fit, key files that couldn't be used, key files not tried (their number and
-///   cost are limited). When no key file could be read, the first read's error.
+///   that was: keys that opened but didn't fit, key files that couldn't be used, key files not tried (the work is
+///   limited). When no key file could be read, the first read's error.
 pub(crate) fn find_key_for<B: ReadBackend, T>(
     be: &B,
     passwd: &impl AsRef<[u8]>,
     mut fits: impl FnMut(Key) -> RusticResult<Option<T>>,
 ) -> RusticResult<(Key, KeyId, T)> {
     let ids = be.list(FileType::Key)?;
-    let (mut tried, mut work, mut failed_reads) = (0, 0, 0);
-    let (mut opened, mut not_opened, mut not_usable) = (0, 0, 0);
-    let (mut read_error, mut file_error) = (None, None);
-    for id in ids.iter().take(MAX_KEYS_TRIED) {
+    let mut search = KeySearch::default();
+    let mut costly = Vec::new();
+    let mut failed_reads = 0;
+    for (n, id) in ids.iter().enumerate() {
         if failed_reads == MAX_FAILED_READS {
+            search.not_tried += ids.len() - n;
             break;
         }
         let key_id = KeyId(*id);
@@ -461,72 +547,39 @@ pub(crate) fn find_key_for<B: ReadBackend, T>(
             Ok(data) => data,
             Err(err) => {
                 warn!("key {key_id} can't be read: {}", err.display_log());
-                tried += 1;
                 failed_reads += 1;
-                not_usable += 1;
-                let _ = read_error.get_or_insert(err);
+                search.not_usable += 1;
+                let _ = search.read_error.get_or_insert(err);
                 continue;
             }
         };
         failed_reads = 0;
-        let file = KeyFile::from_bytes(&data, &key_id);
-        // (one over the limit for a single key file is refused below, before any work)
-        let cost = file.as_ref().map_or(0, KeyFile::scrypt_work);
-        if cost <= constants::MAX_SCRYPT_WORK {
-            if work + cost > MAX_TOTAL_SCRYPT_WORK {
-                continue; // (a cheaper one can still be tried)
-            }
-            work += cost;
+        if hash(&data) != *id {
+            let err = RusticError::new(
+                ErrorKind::Key,
+                "Key file `{key_id}` is damaged: its content doesn't match its name.",
+            )
+            .attach_context("key_id", key_id.to_string());
+            search.unusable(&key_id, err);
+            continue;
         }
-        tried += 1;
-        match file.and_then(|file| file.key_from_password(passwd)) {
-            Ok(key) => match fits(key)? {
-                Some(found) => return Ok((key, key_id, found)),
-                None => opened += 1,
-            },
-            Err(err) if err.is_code("C001") && hash(&data) == *id => not_opened += 1,
-            Err(mut err) => {
-                if err.is_code("C001") {
-                    // (its name is the hash of what was written: this isn't it, so nothing says the password is wrong)
-                    err = RusticError::new(
-                        ErrorKind::Key,
-                        "Key file `{key_id}` is damaged: its content doesn't match its name.",
-                    )
-                    .attach_context("key_id", key_id.to_string());
+        match KeyFile::from_bytes(&data, &key_id) {
+            Ok(file) if file.scrypt_work() > ORDINARY_SCRYPT_WORK => costly.push((key_id, file)),
+            Ok(file) => {
+                if let Some(found) = search.try_file(key_id, &file, passwd, &mut fits)? {
+                    return Ok(found);
                 }
-                warn!("key {key_id} can't be used: {}", err.display_log());
-                not_usable += 1;
-                let _ = file_error.get_or_insert(err);
             }
+            Err(err) => search.unusable(&key_id, err),
         }
     }
-
-    if opened + not_opened == 0 && file_error.is_none() {
-        if let Some(err) = read_error {
-            return Err(err); // (no key file could be read at all: this says nothing about the password)
+    costly.sort_by_key(|(_, file)| file.scrypt_work());
+    for (key_id, file) in &costly {
+        if let Some(found) = search.try_file(*key_id, file, passwd, &mut fits)? {
+            return Ok(found);
         }
     }
-    let not_tried = ids.len() - tried;
-    let reasons: Vec<_> = [
-        (not_opened, "key file(s) it doesn't open"),
-        (opened, "key file(s) it opens, but whose key doesn't decrypt the config file"),
-        (not_usable, "key file(s) that can't be read or used"),
-        (not_tried, "key file(s) that were not tried"),
-    ]
-    .into_iter()
-    .filter(|(n, _)| *n > 0)
-    .map(|(n, what)| format!("{n} {what}"))
-    .collect();
-    if opened + not_usable + not_tried == 0 {
-        return Err(no_key_for_password());
-    }
-    let msg = "The repository couldn't be opened with the given password. It has {reasons}.";
-    // (a file that couldn't be read says more than one that was read and is no key file: it may be the right one)
-    Err(match read_error.or(file_error) {
-        Some(err) => RusticError::with_source(ErrorKind::Key, msg, err),
-        None => RusticError::new(ErrorKind::Key, msg),
-    }
-    .attach_context("reasons", reasons.join(", ")))
+    Err(search.into_error())
 }
 
 /// The error for a password that opens no key file (as [`find_key_in_backend`] gives it).

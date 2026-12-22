@@ -11,7 +11,6 @@ use rstest::rstest;
 use rustic_core::{
     BytesList, ConfigOptions, Credentials, ErrorKind, FileType, Id, KeyOptions, ReadBackend, Repository,
     RepositoryBackends, RepositoryOptions, RusticError, RusticResult, WriteBackend,
-    repofile::KeyId,
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
 use sha2::{Digest, Sha256};
@@ -94,6 +93,8 @@ fn test_keys_with_excessive_scrypt_params_fail(
 #[derive(Debug, Default)]
 struct TestBackend {
     be: InMemoryBackend,
+    /// The key files, in listing order; the tests name them by their place here
+    keys: Vec<Id>,
     unreadable: Vec<(FileType, Id)>,
     read: Mutex<Vec<(FileType, Id)>>,
 }
@@ -101,25 +102,38 @@ struct TestBackend {
 const CONFIG: Id = Id::new([1; 32]);
 
 impl TestBackend {
-    /// With the config `config` and the key files `keys`, listed in this order
+    /// With the config `config` and the key files `keys`, listed in this order, each named by its content's hash
     fn new(config: Vec<u8>, keys: impl IntoIterator<Item = Vec<u8>>) -> Result<Self> {
-        let be = Self::default();
+        let mut be = Self::default();
         be.write_bytes(FileType::Config, &CONFIG, false, config.into())?;
         for (n, key) in keys.into_iter().enumerate() {
-            be.write_bytes(FileType::Key, &at(n), false, key.into())?;
+            let (id, key) = named(u8::try_from(n)?, key);
+            be.add_key(id, key)?;
         }
         Ok(be)
     }
 
-    fn unreadable(mut self, files: impl IntoIterator<Item = (FileType, Id)>) -> Self {
-        self.unreadable.extend(files);
+    fn add_key(&mut self, id: Id, key: Vec<u8>) -> Result<()> {
+        assert!(self.keys.last().is_none_or(|last| *last < id));
+        self.keys.push(id);
+        Ok(self.write_bytes(FileType::Key, &id, false, key.into())?)
+    }
+
+    fn unreadable_keys(mut self, places: impl IntoIterator<Item = usize>) -> Self {
+        self.unreadable.extend(places.into_iter().map(|n| (FileType::Key, self.keys[n])));
         self
     }
 }
 
-/// The id of the key file listed at `n`
-fn at(n: usize) -> Id {
-    Id::new([u8::try_from(n).unwrap(); 32])
+/// `key` with spaces added (JSON allows them) until its hash begins with the byte `first`, and that hash
+fn named(first: u8, mut key: Vec<u8>) -> (Id, Vec<u8>) {
+    loop {
+        let hash: [u8; 32] = Sha256::digest(&key).into();
+        if hash[0] == first {
+            return (Id::new(hash), key);
+        }
+        key.push(b' ');
+    }
 }
 
 impl ReadBackend for TestBackend {
@@ -158,17 +172,18 @@ impl WriteBackend for TestBackend {
     }
 }
 
-/// Opens `be` with the password `test`: the key used, or the error (its text and whether it is the wrong-password
-/// error); and the key files and the number of configs read.
-fn open(be: TestBackend) -> Result<(Result<KeyId, (String, bool)>, Vec<Id>, usize)> {
+/// Opens `be` with the password `test`: the place of the key used, or the error (its text and whether it is the
+/// wrong-password error); the places of the key files read; and the number of times the config was.
+fn open(be: TestBackend) -> Result<(Result<usize, (String, bool)>, Vec<usize>, usize)> {
     let be = Arc::new(be);
+    let place = |id: &Id| be.keys.iter().position(|key| key == id).unwrap();
     let repo = Repository::new(&RepositoryOptions::default(), &RepositoryBackends::new(be.clone(), None))?;
     let opened = repo
         .open(&Credentials::password("test"))
-        .map(|repo| repo.key_id().unwrap())
+        .map(|repo| place(&repo.key_id().unwrap()))
         .map_err(|err| (format!("{err} {err:?}"), err.is_incorrect_password()));
     let read = be.read.lock().unwrap();
-    let keys = read.iter().filter(|(tpe, _)| *tpe == FileType::Key).map(|(_, id)| *id).collect();
+    let keys = read.iter().filter(|(tpe, _)| *tpe == FileType::Key).map(|(_, id)| place(id)).collect();
     Ok((opened, keys, read.iter().filter(|(tpe, _)| *tpe == FileType::Config).count()))
 }
 
@@ -214,24 +229,23 @@ const NOT_A_KEY: &[u8] = b"not a key file";
 fn a_good_key_opens_whatever_the_others_are(#[case] other: Vec<u8>) -> Result<()> {
     let keys = [other.clone(), fixture("key1"), other];
     let (opened, keys, configs) = open(TestBackend::new(fixture("config"), keys)?)?;
-    assert_eq!((opened, keys, configs), (Ok(KeyId::from(at(1))), vec![at(0), at(1)], 1));
+    assert_eq!((opened, keys, configs), (Ok(1), vec![0, 1], 1));
     Ok(())
 }
 
 #[test]
 // the same for key files that can't be read, unless it is one after the other: then the storage fails
 fn a_good_key_opens_after_unreadable_ones() -> Result<()> {
-    let key = |n| (FileType::Key, at(n));
     let be = || TestBackend::new(fixture("config"), [fixture("key2"), fixture("key2"), fixture("key2"), fixture("key2"), fixture("key1")]);
-    let (opened, ..) = open(be()?.unreadable([key(0), key(1), key(3)]))?;
-    assert_eq!(opened, Ok(KeyId::from(at(4))));
-    let (opened, read, _) = open(be()?.unreadable([key(1), key(2), key(3)]))?;
+    let (opened, ..) = open(be()?.unreadable_keys([0, 1, 3]))?;
+    assert_eq!(opened, Ok(4));
+    let (opened, read, _) = open(be()?.unreadable_keys([1, 2, 3]))?;
     let (text, wrong_password) = opened.unwrap_err();
     assert!(!wrong_password && text.contains("the storage failed") && text.contains("1 key file(s) that were not tried"), "{text}");
-    assert_eq!(read, [at(0), at(1), at(2), at(3)]);
+    assert_eq!(read, [0, 1, 2, 3]);
 
     // none can be read: the storage's error itself, and nothing about the password
-    let be = TestBackend::new(fixture("config"), [fixture("key1")])?.unreadable([key(0)]);
+    let be = TestBackend::new(fixture("config"), [fixture("key1")])?.unreadable_keys([0]);
     let (text, wrong_password) = open(be)?.0.unwrap_err();
     assert!(!wrong_password && text.contains("the storage failed") && !text.contains("password"), "{text}");
     Ok(())
@@ -251,18 +265,10 @@ fn a_good_key_opens_after_unreadable_ones() -> Result<()> {
     &["1 key file(s) it doesn't open, 1 key file(s) that can't be read or used", "Couldn't deserialize"],
     false
 )]
-// (still a key file and valid base64, but not the content it is named after: not a wrong password)
-#[case::damaged_key(vec![key1_with("salt", "AAAA")], &["1 key file(s) that can't be read or used", "is damaged"], false)]
 #[case::excessive_scrypt(vec![key1_with("p", 1 << 20)], &["1 key file(s) that can't be read or used", "supported limits"], false)]
 // what the error says when no key opens the repository: a wrong password only if nothing else is wrong
 fn an_open_that_fails_says_why(#[case] keys: Vec<Vec<u8>>, #[case] says: &[&str], #[case] password: bool) -> Result<()> {
-    let be = TestBackend::default();
-    be.write_bytes(FileType::Config, &CONFIG, false, vec![7; 200].into())?;
-    for key in keys {
-        // (named after its content, but for the damaged one)
-        let named = if key == key1_with("salt", "AAAA") { fixture("key1") } else { key.clone() };
-        be.write_bytes(FileType::Key, &Id::new(Sha256::digest(&named).into()), false, key.into())?;
-    }
+    let be = TestBackend::new(vec![7; 200], keys)?;
     let (text, wrong_password) = open(be)?.0.unwrap_err();
     assert_eq!(wrong_password, password, "{text}");
     for part in says {
@@ -275,33 +281,75 @@ fn an_open_that_fails_says_why(#[case] keys: Vec<Vec<u8>>, #[case] says: &[&str]
 // an error of the config that no other key would change is the open's error, and no other key is tried
 fn a_config_that_cannot_be_used_ends_the_search() -> Result<()> {
     let keys = || [fixture("key1"), fixture("key1")];
-    let unreadable = TestBackend::new(fixture("config"), keys())?.unreadable([(FileType::Config, CONFIG)]);
+    let mut unreadable = TestBackend::new(fixture("config"), keys())?;
+    unreadable.unreadable.push((FileType::Config, CONFIG));
     for (be, says) in [(unreadable, "the storage failed"), (TestBackend::new(vec![7; 3], keys())?, "too short")] {
         let (opened, read, configs) = open(be)?;
         let (text, wrong_password) = opened.unwrap_err();
         assert!(!wrong_password && text.contains(says), "{text}");
-        assert_eq!((read, configs), (vec![at(0)], 1));
+        assert_eq!((read, configs), (vec![0], 1));
     }
     Ok(())
 }
 
+#[test]
+// a key file whose content isn't what it is named after is damaged, not a wrong password, and isn't tried: here its key
+// would open the repository
+fn a_key_file_that_does_not_match_its_name_is_not_used() -> Result<()> {
+    let mut be = TestBackend::new(fixture("config"), [])?;
+    be.add_key(Id::new([0; 32]), fixture("key1"))?;
+    let (opened, _, configs) = open(be)?;
+    let (text, wrong_password) = opened.unwrap_err();
+    assert!(!wrong_password && text.contains("1 key file(s) that can't be read or used") && text.contains("is damaged"), "{text}");
+    assert_eq!(configs, 0);
+    Ok(())
+}
+
 #[rstest]
-#[case::last_tried(vec![NOT_A_KEY.to_vec(); 63], None)]
-#[case::number(vec![NOT_A_KEY.to_vec(); 64], Some(1))]
-// (each a quarter of the work an open does in all; they are over the memory limit, so none is really done)
-#[case::work(vec![costly_key(24); 4], Some(1))]
-// (the last one would be over it, and is passed over: the good key still fits)
-#[case::one_too_costly(vec![costly_key(24), costly_key(24), costly_key(24), costly_key(23), costly_key(24)], None)]
-// (over the limit for one key file: no work is done, so none is counted)
-#[case::refused_work(vec![key1_with("p", 1 << 20); 5], None)]
-// the number of key files an open tries and the work it does are limited, and the error says that some weren't tried
-fn an_open_tries_a_limited_number_of_keys(#[case] before: Vec<Vec<u8>>, #[case] not_tried: Option<u32>) -> Result<()> {
-    let good = at(before.len());
-    let keys = before.into_iter().chain([fixture("key1")]);
-    match (open(TestBackend::new(fixture("config"), keys)?)?.0, not_tried) {
-        (Ok(key), None) => assert_eq!(key, KeyId::from(good)),
-        (Err((text, false)), Some(n)) => assert!(text.contains(&format!("{n} key file(s) that were not tried")), "{text}"),
-        other => panic!("{other:?}"),
+// (the first two each ask for the most work one key file may, and together for all that an open does; the others for
+//  next to none)
+#[case::named_by_their_content(true)]
+#[case::named_to_be_listed_first(false)]
+// whoever can add files to the storage can't lock the password out with junk key files listed before the real one
+fn junk_keys_do_not_keep_the_real_one_from_being_tried(#[case] by_content: bool) -> Result<()> {
+    let cheap = key1_with("N", 2);
+    let junk: Vec<_> = [vec![key1_with("p", 128); 2], vec![cheap; 64], vec![NOT_A_KEY.to_vec(); 64]].concat();
+    let real = junk.len();
+    let mut be = TestBackend::new(fixture("config"), [])?;
+    for (n, key) in junk.into_iter().enumerate() {
+        let n = u8::try_from(n)?;
+        let (id, key) = if by_content { named(n, key) } else { (Id::new([n; 32]), key) };
+        be.add_key(id, key)?;
+    }
+    let (id, key) = named(u8::try_from(real)?, fixture("key1"));
+    be.add_key(id, key)?;
+    assert_eq!(open(be)?.0, Ok(real));
+    Ok(())
+}
+
+#[rstest]
+// (2^31 is a quarter of the work an open does in all; these are over the memory limit, so none is really done)
+#[case::all_tried(vec![costly_key(24); 4], &["4 key file(s) that can't be read or used"], None)]
+#[case::one_too_many(vec![costly_key(24); 5], &["4 key file(s) that can't be read or used"], Some(1))]
+// (the cheaper ones first, wherever they are listed: in listing order two would be left)
+#[case::cheapest_first(
+    [vec![costly_key(24); 4], vec![costly_key(23); 2]].concat(),
+    &["5 key file(s) that can't be read or used"],
+    Some(1)
+)]
+// (one over the limit for a single key file is refused without any work, so none is counted)
+#[case::refused(
+    [vec![key1_with("p", 1 << 20); 3], vec![costly_key(24); 4]].concat(),
+    &["7 key file(s) that can't be read or used"],
+    None
+)]
+// the work an open does over all key files is limited, and the error says that some weren't tried
+fn an_open_does_a_limited_amount_of_work(#[case] keys: Vec<Vec<u8>>, #[case] says: &[&str], #[case] not_tried: Option<u32>) -> Result<()> {
+    let (text, wrong_password) = open(TestBackend::new(fixture("config"), keys)?)?.0.unwrap_err();
+    assert!(!wrong_password && says.iter().all(|part| text.contains(part)), "{text}");
+    match not_tried {
+        Some(n) => assert!(text.contains(&format!("{n} key file(s) that were not tried")), "{text}"),
+        None => assert!(!text.contains("not tried"), "{text}"),
     }
     Ok(())
 }
