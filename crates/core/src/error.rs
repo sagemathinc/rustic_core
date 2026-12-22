@@ -223,7 +223,8 @@ impl Display for RusticError {
             context
         };
 
-        if let Some(code) = &self.error_code {
+        // (sb cloud's own codes, `SB…`, have no page there)
+        if let Some(code) = self.error_code.as_ref().filter(|code| !code.starts_with("SB")) {
             let default_docs_url = EcoString::from(constants::DEFAULT_DOCS_URL);
             let docs_url = self
                 .docs_url

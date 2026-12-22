@@ -10,7 +10,7 @@ use bytes::Bytes;
 use rstest::rstest;
 use rustic_core::{
     BytesList, ConfigOptions, Credentials, ErrorKind, FileType, Id, KeyOptions, ReadBackend, Repository,
-    RepositoryBackends, RepositoryOptions, RusticError, RusticResult, WriteBackend,
+    RepositoryBackends, RepositoryOptions, RusticError, RusticResult, WriteBackend, repofile::KeyId,
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
 use sha2::{Digest, Sha256};
@@ -410,6 +410,24 @@ fn junk_keys_do_not_keep_the_real_one_from_being_tried(#[case] by_content: bool)
     let (id, key) = named(u8::try_from(real)?, key());
     be.add_key(id, key)?;
     assert_eq!(open(be)?.0, Ok(real));
+    Ok(())
+}
+
+#[test]
+// the key file that is named is tried first, wherever it is listed, and no other is read; one that isn't there, or that
+// doesn't open the repository, changes nothing but the order
+fn the_named_key_file_is_tried_first() -> Result<()> {
+    let keys = || vec![other_key(), NOT_A_KEY.to_vec(), [other_key(), b" ".to_vec()].concat(), key()];
+    for (named, reads) in [(Some(3), vec![3]), (Some(2), vec![2, 0, 1, 3]), (Some(9), vec![0, 1, 2, 3]), (None, vec![0, 1, 2, 3])] {
+        let be = Arc::new(TestBackend::new(config(), keys())?);
+        let first = named.map(|n| KeyId::from(be.keys.get(n).copied().unwrap_or_default()));
+        let repo = Repository::new(&RepositoryOptions::default(), &RepositoryBackends::new(be.clone(), None))?;
+        let repo = repo.open_beginning_with(&Credentials::password("test"), first.as_ref())?;
+        assert_eq!(repo.key_id().unwrap(), KeyId::from(be.keys[3]), "{named:?}");
+        let read: Vec<_> = be.read.lock().unwrap().iter().filter(|(tpe, _)| *tpe == FileType::Key)
+            .map(|(_, id)| be.keys.iter().position(|key| key == id).unwrap()).collect();
+        assert_eq!(read, reads, "{named:?}");
+    }
     Ok(())
 }
 

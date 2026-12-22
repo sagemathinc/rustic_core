@@ -145,8 +145,7 @@ impl KeyFile {
     fn kdf_params(&self) -> RusticResult<Params> {
         // scrypt allocates `128 * r * (N + p + 1)` bytes and its runtime grows with `128 * r * N * p`. (This limits what
         // one key file may ask for at all; what a search counts and adds up is `counted_work`)
-        let (n, r, p) = (u128::from(self.n), u128::from(self.r), u128::from(self.p));
-        if n == 0
+        if self.n == 0
             || self.scrypt_memory() > constants::MAX_SCRYPT_MEMORY
             || self.scrypt_work() > constants::MAX_SCRYPT_WORK
         {
@@ -540,11 +539,12 @@ impl KeySearch {
         .collect();
         let msg = "The repository couldn't be opened with the given password. It has {reasons}.";
         // (a file that couldn't be read says more than one that was read and is no key file: it may be the right one)
-        match self.read_error.or(self.file_error) {
+        let err = match self.read_error.or(self.file_error) {
             Some(err) => RusticError::with_source(ErrorKind::Key, msg, err),
             None => RusticError::new(ErrorKind::Key, msg),
         }
-        .attach_context("reasons", reasons.join(", "))
+        .attach_context("reasons", reasons.join(", "));
+        err.attach_error_code(if self.not_tried > 0 { "SB01" } else { "SB02" })
     }
 }
 
@@ -557,31 +557,41 @@ impl KeySearch {
 /// before any `scrypt` work, one whose parameters aren't allowed costs none, and only costly ones can be left untried
 /// as long as the storage can be read.
 ///
+/// `first` is the key file to begin with, if it is there, a costly one too: when it fits, no other is read, and the others
+/// only make the listing longer. It is checked as any other, and when it doesn't fit, or isn't there, the search is as
+/// without it.
+///
 /// `fits` gives `None` for a key that doesn't fit, and an error for what no other key would change.
 ///
 /// # Errors
 ///
 /// * If listing the key files fails
 /// * If `fits` fails
-/// * If no key fits: `C002` when the password opened none and nothing else was wrong. Otherwise the error says all
+/// * If no key fits: `C002` when the password opened none and nothing else was wrong, `SB01` when key files were left
+///   untried (one of them may be the right one), else `SB02`. For the last two the error says all
 ///   that was: keys that opened but didn't fit, key files that couldn't be used, key files not tried (see
 ///   [`Limits`]). When none was read and all
 ///   that was wrong is failed reads, the first one's error.
 pub(crate) fn find_key_for<B: ReadBackend, T>(
     be: &B,
+    first: Option<&KeyId>,
     passwd: &impl AsRef<[u8]>,
     fits: impl FnMut(Key) -> RusticResult<Option<T>>,
 ) -> RusticResult<(Key, KeyId, T)> {
-    find_key_within(&LIMITS, be, passwd, fits)
+    find_key_within(&LIMITS, be, first, passwd, fits)
 }
 
 fn find_key_within<B: ReadBackend, T>(
     limits: &Limits,
     be: &B,
+    first: Option<&KeyId>,
     passwd: &impl AsRef<[u8]>,
     mut fits: impl FnMut(Key) -> RusticResult<Option<T>>,
 ) -> RusticResult<(Key, KeyId, T)> {
-    let files = be.list_with_size(FileType::Key)?;
+    let mut files = be.list_with_size(FileType::Key)?;
+    if let Some(place) = first.and_then(|first| files.iter().position(|(id, _)| *id == **first)) {
+        files[..=place].rotate_right(1);
+    }
     let mut search = KeySearch::default();
     let mut costly = Vec::new();
     let (mut failed_reads, mut storage_fails) = (0, false);
@@ -656,7 +666,9 @@ fn find_key_within<B: ReadBackend, T>(
         });
         if let Err(err) = params {
             search.unusable(&key_id, "its scrypt parameters aren't supported", err);
-        } else if file.counted_work() > limits.ordinary_work || file.scrypt_memory() > limits.ordinary_memory {
+        } else if first != Some(&key_id)
+            && (file.counted_work() > limits.ordinary_work || file.scrypt_memory() > limits.ordinary_memory)
+        {
             // (the cheapest ones are kept, in the order they are tried in)
             let place = costly.partition_point(|(_, other): &(_, KeyFile)| other.counted_work() <= file.counted_work());
             costly.insert(place, (key_id, file));
@@ -787,6 +799,11 @@ mod tests {
 
     /// The place in `files`, listed in this order, of the one that opens with the password `right`; or the error
     fn search(limits: &Limits, files: &[KeyFile]) -> Result<usize, String> {
+        search_from(limits, None, files)
+    }
+
+    /// [`search`], beginning with the one at this place
+    fn search_from(limits: &Limits, first: Option<usize>, files: &[KeyFile]) -> Result<usize, String> {
         let mut keys = Keys::default();
         let mut ids = Vec::new();
         for (n, file) in files.iter().enumerate() {
@@ -798,9 +815,9 @@ mod tests {
             ids.push(hash(&data));
             let _ = keys.0.insert(hash(&data), data.into());
         }
-        find_key_within(limits, &keys, &"right", |_| Ok(Some(())))
+        find_key_within(limits, &keys, first.map(|n| KeyId(ids[n])).as_ref(), &"right", |_| Ok(Some(())))
             .map(|(_, id, ())| ids.iter().position(|i| *i == *id).unwrap())
-            .map_err(|err| err.to_string())
+            .map_err(|err| format!("{err} {err:?}"))
     }
 
     #[test]
@@ -817,7 +834,10 @@ mod tests {
         // exactly all the work, and then one more
         assert_eq!(search(&limits, &[wrong(8), key_file("right", 8)]), Ok(1));
         let err = search(&limits, &[wrong(8), wrong(8), key_file("right", 8)]).unwrap_err();
-        assert!(not_tried(1)(&err), "{err}");
+        assert!(not_tried(1)(&err) && err.contains("SB01"), "{err}");
+        // the one to begin with is tried at once, though it is costly and there is an ordinary one that is right
+        let files = [key_file("right", 5), wrong(8), key_file("right", 9)];
+        assert_eq!(search_from(&limits, Some(2), &files), Ok(2));
         // what is refused counts for no work: these would leave none
         let salted = || KeyFile { salt: vec![0; limits.salt + 1], ..wrong(8) };
         assert_eq!(search(&limits, &[salted(), salted(), key_file("right", 8)]), Ok(2));
@@ -874,8 +894,8 @@ mod tests {
                 let data = serde_json::to_vec(&key_file("right", *log_n)).unwrap();
                 let _ = keys.0.insert(hash(&data), data.into());
             }
-            LOGGED.take();
-            let found = find_key_within(&after(slow), &keys, &"right", |_| {
+            let _ = LOGGED.take();
+            let found = find_key_within(&after(slow), &keys, None, &"right", |_| {
                 std::thread::sleep(pause);
                 Ok(None::<()>)
             });
@@ -920,7 +940,7 @@ mod tests {
         let id = hash(&right);
         let _ = keys.0.insert(id, right.into());
         assert!(keys.0.range(..id).count() > 2900);
-        let found = find_key_within(&LIMITS, &keys, &"right", |_| Ok(Some(())));
+        let found = find_key_within(&LIMITS, &keys, None, &"right", |_| Ok(Some(())));
         assert_eq!(*found.unwrap().1, id);
     }
 

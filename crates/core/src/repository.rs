@@ -349,7 +349,22 @@ impl<S> Repository<S> {
     /// * If listing the repository config file failed
     /// * If there is more than one repository config file
     pub fn open(self, credentials: &Credentials) -> RusticResult<Repository<OpenStatus>> {
-        self.open_may_use_hot(credentials, true)
+        self.open_may_use_hot(credentials, None, true)
+    }
+
+    /// `sb cloud`: [`Self::open`], beginning with the key file `first` (see [`Self::key_id`]). When the password opens the
+    /// repository with it, no other key file is read: more of them only make the listing longer. When it doesn't, or `first` isn't there,
+    /// the others are tried as without it. It makes no difference for a master key.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`]
+    pub fn open_beginning_with(
+        self,
+        credentials: &Credentials,
+        first: Option<&KeyId>,
+    ) -> RusticResult<Repository<OpenStatus>> {
+        self.open_may_use_hot(credentials, first, true)
     }
 
     /// Open the repository with a given password using only the cold repository.
@@ -369,12 +384,13 @@ impl<S> Repository<S> {
     /// * If listing the repository config file failed
     /// * If there is more than one repository config file
     pub fn open_only_cold(self, credentials: &Credentials) -> RusticResult<Repository<OpenStatus>> {
-        self.open_may_use_hot(credentials, false)
+        self.open_may_use_hot(credentials, None, false)
     }
 
     fn open_may_use_hot(
         self,
         credentials: &Credentials,
+        first: Option<&KeyId>,
         use_hot: bool,
     ) -> RusticResult<Repository<OpenStatus>> {
         let config_id = if use_hot && let Some(be) = &self.be_hot {
@@ -438,9 +454,9 @@ impl<S> Repository<S> {
                     DecryptBackend::new(be.clone(), key).file_from_bytes(&config_id, data)
                 };
                 let (key, key_id, config) = if use_hot {
-                    find_key_for(&self.be, &password, fits)?
+                    find_key_for(&self.be, first, &password, fits)?
                 } else {
-                    find_key_for(&self.be_cold, &password, fits)?
+                    find_key_for(&self.be_cold, first, &password, fits)?
                 };
                 (key, Some(key_id), config)
             }
