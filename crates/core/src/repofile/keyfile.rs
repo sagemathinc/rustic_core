@@ -36,7 +36,7 @@ pub(super) mod constants {
         std::mem::size_of::<T>() * 8
     }
 
-    /// Maximum memory `scrypt` may allocate for a key file, i.e. `128 * r * (N + p)` bytes.
+    /// Maximum memory `scrypt` may allocate for a key file, i.e. `128 * r * (N + p + 1)` bytes.
     ///
     /// Key files are read from the backend before the password is checked, so their parameters
     /// can't be trusted. Keys created by rustic use 128 MiB, keys created by restic at most 60 MiB.
@@ -100,6 +100,11 @@ impl KeyFile {
         128 * u128::from(self.r) * u128::from(self.n) * u128::from(self.p)
     }
 
+    /// The memory `scrypt` allocates for this key file (see [`constants::MAX_SCRYPT_MEMORY`])
+    fn scrypt_memory(&self) -> u128 {
+        128 * u128::from(self.r) * (u128::from(self.n) + u128::from(self.p) + 1)
+    }
+
     /// The work [`find_key_for`] counts for this key file: `scrypt`'s, but at least that of `N = 16`. For a smaller `N`,
     /// the hashing before and after the part that `N` repeats is what takes the time.
     fn counted_work(&self) -> u128 {
@@ -138,10 +143,10 @@ impl KeyFile {
 
     /// The `scrypt` parameters, checked: no memory is allocated and no work done
     fn kdf_params(&self) -> RusticResult<Params> {
-        // scrypt allocates `128 * r * (N + p)` bytes and its runtime grows with `128 * r * N * p`
+        // scrypt allocates `128 * r * (N + p + 1)` bytes and its runtime grows with `128 * r * N * p`
         let (n, r, p) = (u128::from(self.n), u128::from(self.r), u128::from(self.p));
         if n == 0
-            || 128 * r * (n + p) > constants::MAX_SCRYPT_MEMORY
+            || self.scrypt_memory() > constants::MAX_SCRYPT_MEMORY
             || self.scrypt_work() > constants::MAX_SCRYPT_WORK
         {
             return Err(RusticError::new(
@@ -434,8 +439,14 @@ pub(crate) fn key_from_backend<B: ReadBackend>(
 struct Limits {
     /// A key file that asks for more `scrypt` work than this is a costly one: it is tried after the others
     ordinary_work: u128,
+    /// So is one that asks for more memory than this, in bytes
+    ordinary_memory: u128,
     /// The most `scrypt` work over all costly key files. There is no limit over the ordinary ones: every one is tried
     costly_work: u128,
+    /// The most costly key files kept in memory, the cheapest ones
+    costly_files: usize,
+    /// After this long the search says that it is slow
+    slow: std::time::Duration,
     /// The largest key file read, in bytes
     file_size: u32,
     /// The longest salt used, in bytes: `scrypt` reads it again and again, which its work doesn't count
@@ -446,13 +457,20 @@ struct Limits {
 }
 
 /// Key files created by rustic have less than 1 KiB, a salt of 64 bytes and ask for `2^27` of work, about a third of a
-/// second. Those created by restic are alike, but ask for what takes it half a second where it runs: up to about twice
-/// that has been seen. Ordinary is four times rustic's, so all of these are tried, however many there are: key files added
-/// by someone else can make an open slow, but not refuse the right password. The costly ones together get the work of two
-/// that ask for the most one may.
+/// second, and as many bytes of memory. Those created by restic ask for less memory (`N = 2^15`, `r = 8`) and, by `p`, for
+/// what takes half a second where they are created: `p` up to 6 has been seen. Ordinary is up to four times rustic's work,
+/// which is `p` up to 16, and a little less than twice its memory. All of these are tried, however many there are: key
+/// files added by someone else can make an open slow, but not refuse the right password of an ordinary key file. The
+/// costly ones together get the work of two that ask for the most one may; each asks for about `2^28` at least, so some 32
+/// of them use that up. Added ones can thus refuse the right password of a costly key file, and each may take up to
+/// [`constants::MAX_SCRYPT_MEMORY`] while it is tried.
 const LIMITS: Limits = Limits {
     ordinary_work: 1 << 29,
+    // (rustic's is `2^27` and 1 KiB)
+    ordinary_memory: 1 << 28,
     costly_work: 2 * constants::MAX_SCRYPT_WORK,
+    costly_files: 64,
+    slow: std::time::Duration::from_secs(20),
     file_size: 64 * 1024,
     salt: 128,
     failed_reads: 3,
@@ -535,7 +553,8 @@ impl KeySearch {
 /// over: it doesn't stop another one from opening the repository.
 ///
 /// Whoever can add files to the storage can add key files. One whose content doesn't hash to its name is passed over
-/// before any `scrypt` work, one whose parameters aren't allowed costs none, and only costly ones can be left untried.
+/// before any `scrypt` work, one whose parameters aren't allowed costs none, and only costly ones can be left untried
+/// as long as the storage can be read.
 ///
 /// `fits` gives `None` for a key that doesn't fit, and an error for what no other key would change.
 ///
@@ -564,12 +583,19 @@ fn find_key_within<B: ReadBackend, T>(
     let files = be.list_with_size(FileType::Key)?;
     let mut search = KeySearch::default();
     let mut costly = Vec::new();
-    // (each asks for more than the ordinary work, so no more of them than this can be tried: no more are kept in memory)
-    let most_costly = usize::try_from(limits.costly_work / limits.ordinary_work).unwrap_or(usize::MAX);
     let (mut failed_reads, mut storage_fails) = (0, false);
-    let (mut work, mut slow) = (0, false);
+    let start = std::time::Instant::now();
+    let mut said = false;
+    // (said once, before the first key file that is tried after that long)
+    let mut slow = |tried: &KeySearch| {
+        if !said && start.elapsed() >= limits.slow {
+            said = true;
+            warn!("the search for a key file that the password opens is slow: {} of {} did not", tried.not_opened, files.len());
+        }
+    };
     for (n, (id, size)) in files.iter().enumerate() {
         let key_id = KeyId(*id);
+        slow(&search);
         if *size == 0 || *size > limits.file_size {
             let err = RusticError::new(
                 ErrorKind::Key,
@@ -629,27 +655,24 @@ fn find_key_within<B: ReadBackend, T>(
         });
         if let Err(err) = params {
             search.unusable(&key_id, "its scrypt parameters aren't supported", err);
-        } else if file.counted_work() > limits.ordinary_work {
+        } else if file.counted_work() > limits.ordinary_work || file.scrypt_memory() > limits.ordinary_memory {
             // (the cheapest ones are kept, in the order they are tried in)
             let place = costly.partition_point(|(_, other): &(_, KeyFile)| other.counted_work() <= file.counted_work());
             costly.insert(place, (key_id, file));
-            if costly.len() > most_costly {
+            if costly.len() > limits.costly_files {
                 let _ = costly.pop();
                 search.not_tried += 1;
             }
-        } else {
-            if work > limits.costly_work && !slow {
-                slow = true;
-                warn!("the password opened none of the key files tried so far; there are {} in all, which can take long", files.len());
-            }
-            work += file.counted_work();
-            if let Some(found) = search.try_file(key_id, &file, passwd, &mut fits)? {
-                return Ok(found);
-            }
+        } else if let Some(found) = search.try_file(key_id, &file, passwd, &mut fits)? {
+            return Ok(found);
         }
+    }
+    if !costly.is_empty() {
+        warn!("no other key file opens the repository: trying {} that ask for much work or memory, which can take long", costly.len());
     }
     let mut work = 0;
     for (key_id, file) in &costly {
+        slow(&search);
         work += file.counted_work();
         if work > limits.costly_work {
             search.not_tried += 1; // (nor is any after it: they ask for as much or more)
@@ -794,7 +817,14 @@ mod tests {
         assert_eq!(search(&limits, &[wrong(8), key_file("right", 8)]), Ok(1));
         let err = search(&limits, &[wrong(8), wrong(8), key_file("right", 8)]).unwrap_err();
         assert!(not_tried(1)(&err), "{err}");
-        // of more costly ones than can be tried the cheapest are kept, wherever they are listed
+        // what is refused counts for no work: these would leave none
+        let salted = || KeyFile { salt: vec![0; limits.salt + 1], ..wrong(8) };
+        assert_eq!(search(&limits, &[salted(), salted(), key_file("right", 8)]), Ok(2));
+        // one that asks for more memory comes last too, though its work is ordinary
+        let little = Limits { ordinary_memory: 1 << 15, ..limits };
+        assert_eq!(search(&little, &[key_file("right", 5), wrong(4), key_file("right", 4)]), Ok(2));
+        // of more costly ones than are kept the cheapest are, wherever they are listed
+        let limits = Limits { costly_files: 16, ..limits };
         let mut files: Vec<_> = (0..20).map(|_| wrong(7)).collect();
         files.push(key_file("right", 6));
         assert_eq!(search(&limits, &files), Ok(20));
@@ -807,6 +837,56 @@ mod tests {
         for part in ["2 key file(s) it doesn't open", "1 key file(s) that can't be read or used", "1 key file(s) that were not tried"] {
             assert!(err.contains(part), "no `{part}` in {err}");
         }
+    }
+
+    std::thread_local! {
+        /// The lines logged by this thread, thus by its test
+        static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct Logger;
+    impl log::Log for Logger {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            LOGGED.with_borrow_mut(|lines| lines.push(format!("{} {}", record.level(), record.args())));
+        }
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn a_slow_search_says_so_once() {
+        use std::time::Duration;
+        log::set_logger(&Logger).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+        let after = |slow| Limits { ordinary_work: 1 << 15, slow, ..LIMITS };
+        // (each key file opens with the password, but its key doesn't fit, which takes `pause`)
+        let warned = |slow, sizes: &[u32], pause| {
+            let mut keys = Keys::default();
+            for log_n in sizes {
+                let data = serde_json::to_vec(&key_file("right", *log_n)).unwrap();
+                let _ = keys.0.insert(hash(&data), data.into());
+            }
+            LOGGED.take();
+            let found = find_key_within(&after(slow), &keys, &"right", |_| {
+                std::thread::sleep(pause);
+                Ok(None::<()>)
+            });
+            assert!(found.is_err());
+            LOGGED.take().into_iter().filter(|line| line.starts_with("WARN ") && !line.contains("passed over"))
+                .collect::<Vec<_>>()
+        };
+        let is_slow = |line: &String| line.contains("is slow");
+        let is_costly = |line: &String| line.contains("trying 2 that ask for much work");
+
+        let lines = warned(Duration::ZERO, &[5, 5, 5], Duration::ZERO);
+        assert!(lines.len() == 1 && is_slow(&lines[0]), "{lines:?}");
+        // the costly ones are announced, and a search that gets slow only while it tries them says so too
+        let lines = warned(Duration::from_secs(1), &[6, 6], Duration::from_millis(1100));
+        assert!(lines.len() == 2 && lines.iter().any(is_costly) && lines.iter().any(is_slow), "{lines:?}");
+        // one that isn't slow, and has no costly ones to try, says nothing
+        assert_eq!(warned(Duration::MAX, &[5, 5], Duration::ZERO), Vec::<String>::new());
     }
 
     #[test]
@@ -842,11 +922,16 @@ mod tests {
     fn the_key_files_of_rustic_and_restic_are_ordinary() -> RusticResult<()> {
         let mut file = KeyFile::generate(Key::new(), &"test", None, None, false)?;
         assert_eq!(file.counted_work() * 4, LIMITS.ordinary_work);
+        assert!((LIMITS.ordinary_memory / 2..LIMITS.ordinary_memory).contains(&file.scrypt_memory()));
         // (`restic key add` has been seen to use these with p up to 6)
         (file.n, file.r, file.p) = (1 << 15, 8, 6);
         assert!(file.counted_work() * 2 < LIMITS.ordinary_work);
         // one that asks for the most is tried though another one does before it
         assert_eq!(LIMITS.costly_work, 2 * constants::MAX_SCRYPT_WORK);
+        // as many costly ones are kept as can be tried: the cheapest ones ask for much memory, not work
+        (file.n, file.r, file.p) = (1 << 21, 1, 1);
+        assert!(file.scrypt_memory() > LIMITS.ordinary_memory);
+        assert!(file.counted_work() * u128::try_from(LIMITS.costly_files).unwrap() > LIMITS.costly_work);
         // a tiny N doesn't make one cheaper than N = 16
         (file.n, file.r, file.p) = (2, 8, 1 << 17);
         assert!(file.counted_work() > LIMITS.ordinary_work && file.scrypt_work() < LIMITS.ordinary_work);

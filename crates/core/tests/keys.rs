@@ -392,8 +392,8 @@ fn a_key_file_that_does_not_match_its_name_is_not_used() -> Result<()> {
 }
 
 #[rstest]
-// (the first two each ask for the most work one key file may, 2^32, and together for all that an open does; the others for
-//  next to none)
+// (the first two each ask for the most work one key file may, 2^32, and together for all that the costly ones may; the
+//  others for next to none)
 #[case::named_by_their_content(true)]
 #[case::named_to_be_listed_first(false)]
 // whoever can add files to the storage can't lock the password out with junk key files listed before the real one
@@ -414,9 +414,8 @@ fn junk_keys_do_not_keep_the_real_one_from_being_tried(#[case] by_content: bool)
 }
 
 #[test]
-// (each asks for a quarter of the work an open does in all, but for more memory than is allowed)
-// key files that are refused before any work is done count for none: the real one after them opens the repository
-fn refused_keys_count_for_no_work() -> Result<()> {
+// key files whose parameters are refused (these ask for more memory than is allowed) don't stop the search
+fn refused_keys_are_passed_over() -> Result<()> {
     let keys = vec![costly_key(24); 9].into_iter().chain([key()]);
     assert_eq!(open(TestBackend::new(config(), keys)?)?.0, Ok(9));
     Ok(())
