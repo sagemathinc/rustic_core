@@ -830,6 +830,11 @@ mod tests {
         assert_eq!(search(&limits, &files), Ok(20));
         let err = search(&limits, &files[..20]).unwrap_err();
         assert!(not_tried(16)(&err) && err.contains("4 key file(s) it doesn't open"), "{err}");
+        // exactly as many as are kept, and then one more
+        let keep = |costly_files| Limits { costly_files, ..limits };
+        assert_eq!(search(&keep(2), &[wrong(7), key_file("right", 7)]), Ok(1));
+        let err = search(&keep(1), &[wrong(7), key_file("right", 7)]).unwrap_err();
+        assert!(not_tried(1)(&err), "{err}");
         // what is refused, what is left untried and what doesn't open are told apart
         let mut refused = wrong(5);
         refused.r = 0;
@@ -928,6 +933,11 @@ mod tests {
         assert!(file.counted_work() * 2 < LIMITS.ordinary_work);
         // one that asks for the most is tried though another one does before it
         assert_eq!(LIMITS.costly_work, 2 * constants::MAX_SCRYPT_WORK);
+        // the block that scrypt works in counts too: without it this asks for exactly what is allowed
+        let mut large = key_file("right", 1);
+        (large.n, large.r, large.p) = (1, 1 << 22, 1);
+        assert_eq!(large.scrypt_memory() - (128 << 22), constants::MAX_SCRYPT_MEMORY);
+        assert!(large.kdf_params().is_err());
         // as many costly ones are kept as can be tried: the cheapest ones ask for much memory, not work
         (file.n, file.r, file.p) = (1 << 21, 1, 1);
         assert!(file.scrypt_memory() > LIMITS.ordinary_memory);
