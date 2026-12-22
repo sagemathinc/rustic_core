@@ -2,7 +2,7 @@
 use std::{
     fs::File,
     io::Read,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use anyhow::Result;
@@ -89,13 +89,15 @@ fn test_keys_with_excessive_scrypt_params_fail(
 }
 
 /// `sb cloud`: a repository whose files can fail to be read, and that records what is read. The password `test` opens
-/// `key1`, whose master key decrypts `config`; `key2` has the same master key and another password.
+/// `key()`, whose master key decrypts `config()`; `other_key()` has the same master key and another password.
 #[derive(Debug, Default)]
 struct TestBackend {
     be: InMemoryBackend,
     /// The key files, in listing order; the tests name them by their place here
     keys: Vec<Id>,
     unreadable: Vec<(FileType, Id)>,
+    /// The key files can be listed only this many times (None: always)
+    lists: Mutex<Option<usize>>,
     read: Mutex<Vec<(FileType, Id)>>,
 }
 
@@ -141,6 +143,9 @@ impl ReadBackend for TestBackend {
         self.be.location()
     }
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        if let (FileType::Key, Some(left)) = (tpe, self.lists.lock().unwrap().as_mut()) {
+            *left = left.checked_sub(1).ok_or_else(|| RusticError::new(ErrorKind::Backend, "the listing failed"))?;
+        }
         let mut list = self.be.list_with_size(tpe)?;
         list.sort_unstable();
         Ok(list)
@@ -153,6 +158,10 @@ impl ReadBackend for TestBackend {
         self.be.read_full(tpe, id)
     }
     fn read_partial(&self, tpe: FileType, id: &Id, cacheable: bool, offset: u32, length: u32) -> RusticResult<Bytes> {
+        self.read.lock().unwrap().push((tpe, *id));
+        if self.unreadable.contains(&(tpe, *id)) {
+            return Err(RusticError::new(ErrorKind::Backend, "the storage failed"));
+        }
         self.be.read_partial(tpe, id, cacheable, offset, length)
     }
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
@@ -191,16 +200,40 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!("tests/fixtures/{name}")).unwrap()
 }
 
-/// key1 with `field` changed to `value`
-fn key1_with(field: &str, value: impl Into<serde_json::Value>) -> Vec<u8> {
-    let mut key: serde_json::Value = serde_json::from_slice(&fixture("key1")).unwrap();
+/// A new repository's config, its key file (password `test`) and another one (password `other`)
+static REPOSITORY: LazyLock<[Vec<u8>; 3]> = LazyLock::new(|| {
+    let be = Arc::new(InMemoryBackend::new());
+    let key_opts = KeyOptions::default();
+    let repo = Repository::new(&RepositoryOptions::default(), &RepositoryBackends::new(be.clone(), None))
+        .unwrap()
+        .init(&Credentials::password("test"), &key_opts, &ConfigOptions::default())
+        .unwrap();
+    let key = repo.key_id().unwrap();
+    let other = repo.add_key("other", &key_opts).unwrap();
+    let config = be.list(FileType::Config).unwrap()[0];
+    [(FileType::Config, config), (FileType::Key, *key), (FileType::Key, *other)]
+        .map(|(tpe, id)| be.read_full(tpe, &id).unwrap().to_vec())
+});
+fn config() -> Vec<u8> {
+    REPOSITORY[0].clone()
+}
+fn key() -> Vec<u8> {
+    REPOSITORY[1].clone()
+}
+fn other_key() -> Vec<u8> {
+    REPOSITORY[2].clone()
+}
+
+/// `key()` with `field` changed to `value`
+fn key_with(field: &str, value: impl Into<serde_json::Value>) -> Vec<u8> {
+    let mut key: serde_json::Value = serde_json::from_slice(&key()).unwrap();
     key[field] = value.into();
     serde_json::to_vec(&key).unwrap()
 }
 
 /// A key file whose parameters ask for `2^(log_n + 7)` bytes and as much work
 fn costly_key(log_n: u32) -> Vec<u8> {
-    let mut key: serde_json::Value = serde_json::from_slice(&fixture("key1")).unwrap();
+    let mut key: serde_json::Value = serde_json::from_slice(&key()).unwrap();
     (key["N"], key["r"], key["p"]) = ((1_u32 << log_n).into(), 1.into(), 1.into());
     serde_json::to_vec(&key).unwrap()
 }
@@ -219,53 +252,82 @@ const NOT_A_KEY: &[u8] = b"not a key file";
 
 #[rstest]
 #[case::not_json(NOT_A_KEY.to_vec())]
-#[case::empty(Vec::new())]
 #[case::damaged_data(fixture("key-failing"))]
-#[case::excessive_scrypt(key1_with("N", 1_u32 << 31))]
-#[case::another_password(fixture("key2"))]
+#[case::excessive_scrypt(key_with("N", 1_u32 << 31))]
+#[case::another_password(other_key())]
 #[case::another_master_key(stray_key())]
 // whatever is wrong with another key file, a good one opens the repository, listed after it or before it; nothing
 // listed after the good one is read, and the config is read once
 fn a_good_key_opens_whatever_the_others_are(#[case] other: Vec<u8>) -> Result<()> {
-    let keys = [other.clone(), fixture("key1"), other];
-    let (opened, keys, configs) = open(TestBackend::new(fixture("config"), keys)?)?;
+    let keys = [other.clone(), key(), other];
+    let (opened, keys, configs) = open(TestBackend::new(config(), keys)?)?;
     assert_eq!((opened, keys, configs), (Ok(1), vec![0, 1], 1));
     Ok(())
 }
 
 #[test]
-// the same for key files that can't be read, unless it is one after the other: then the storage fails
+// the same for key files that can't be read, however many, unless the storage as a whole fails
 fn a_good_key_opens_after_unreadable_ones() -> Result<()> {
-    let be = || TestBackend::new(fixture("config"), [fixture("key2"), fixture("key2"), fixture("key2"), fixture("key2"), fixture("key1")]);
-    let (opened, ..) = open(be()?.unreadable_keys([0, 1, 3]))?;
-    assert_eq!(opened, Ok(4));
-    let (opened, read, _) = open(be()?.unreadable_keys([1, 2, 3]))?;
+    let be = || TestBackend::new(config(), [vec![other_key(); 7], vec![key()]].concat());
+    let (opened, read, _) = open(be()?.unreadable_keys(0..7))?;
+    assert_eq!((opened, read), (Ok(7), (0..8).collect()));
+
+    // the storage fails after the first listing: three reads show it, and no more are made
+    let failing = |lists| -> Result<_> {
+        let be = be()?.unreadable_keys(1..8);
+        *be.lists.lock().unwrap() = Some(lists);
+        open(be)
+    };
+    let (opened, read, _) = failing(1)?;
     let (text, wrong_password) = opened.unwrap_err();
-    assert!(!wrong_password && text.contains("the storage failed") && text.contains("1 key file(s) that were not tried"), "{text}");
+    assert!(!wrong_password && text.contains("the storage failed") && text.contains("4 key file(s) that were not tried"), "{text}");
     assert_eq!(read, [0, 1, 2, 3]);
+    // (it fails later: three more)
+    assert_eq!(failing(2)?.1, [0, 1, 2, 3, 4, 5, 6]);
 
     // none can be read: the storage's error itself, and nothing about the password
-    let be = TestBackend::new(fixture("config"), [fixture("key1")])?.unreadable_keys([0]);
-    let (text, wrong_password) = open(be)?.0.unwrap_err();
+    let (text, wrong_password) = open(TestBackend::new(config(), [key()])?.unreadable_keys([0]))?.0.unwrap_err();
     assert!(!wrong_password && text.contains("the storage failed") && !text.contains("password"), "{text}");
     Ok(())
 }
 
 #[rstest]
-#[case::wrong_password(vec![fixture("key2")], &[], true)]
-#[case::damaged_config(vec![fixture("key1")], &["1 key file(s) it opens, but whose key doesn't decrypt the config"], false)]
+#[case::empty(Vec::new(), "0")]
+#[case::too_large([key(), vec![b' '; 65536]].concat(), "bytes, which isn't the size")]
+// a key file that doesn't have the size of one isn't read
+fn a_key_file_of_another_size_is_not_read(#[case] other: Vec<u8>, #[case] says: &str) -> Result<()> {
+    let with = |keys: Vec<Vec<u8>>| -> Result<_> {
+        let mut be = TestBackend::new(config(), [])?;
+        for (n, key) in keys.into_iter().enumerate() {
+            be.add_key(Id::new([u8::try_from(n)?; 32]), key)?;
+        }
+        open(be)
+    };
+    let (opened, read, _) = with(vec![other])?;
+    let (text, wrong_password) = opened.unwrap_err();
+    assert!(!wrong_password && text.contains(says), "{text}");
+    assert!(read.is_empty(), "{read:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::wrong_password(vec![other_key()], &[], true)]
+#[case::damaged_config(vec![key()], &["1 key file(s) it opens, but whose key doesn't decrypt the config"], false)]
 // (both: either can be the one that matters)
 #[case::another_unusable(
-    vec![NOT_A_KEY.to_vec(), fixture("key1")],
+    vec![NOT_A_KEY.to_vec(), key()],
     &["1 key file(s) it opens, but whose", "1 key file(s) that can't be read or used", "Couldn't deserialize"],
     false
 )]
 #[case::wrong_password_and_unusable(
-    vec![fixture("key2"), NOT_A_KEY.to_vec()],
+    vec![other_key(), NOT_A_KEY.to_vec()],
     &["1 key file(s) it doesn't open, 1 key file(s) that can't be read or used", "Couldn't deserialize"],
     false
 )]
-#[case::excessive_scrypt(vec![key1_with("p", 1 << 20)], &["1 key file(s) that can't be read or used", "supported limits"], false)]
+#[case::excessive_scrypt(vec![key_with("p", 1 << 20)], &["1 key file(s) that can't be read or used", "supported limits"], false)]
+// (scrypt reads the salt once for each block it makes: a long one is work that N, r and p don't show)
+#[case::long_salt(vec![key_with("salt", "A".repeat(176))], &["1 key file(s) that can't be read or used", "too long"], false)]
+#[case::longest_salt(vec![key_with("salt", "A".repeat(168))], &[], true)]
 // what the error says when no key opens the repository: a wrong password only if nothing else is wrong
 fn an_open_that_fails_says_why(#[case] keys: Vec<Vec<u8>>, #[case] says: &[&str], #[case] password: bool) -> Result<()> {
     let be = TestBackend::new(vec![7; 200], keys)?;
@@ -280,8 +342,8 @@ fn an_open_that_fails_says_why(#[case] keys: Vec<Vec<u8>>, #[case] says: &[&str]
 #[test]
 // an error of the config that no other key would change is the open's error, and no other key is tried
 fn a_config_that_cannot_be_used_ends_the_search() -> Result<()> {
-    let keys = || [fixture("key1"), fixture("key1")];
-    let mut unreadable = TestBackend::new(fixture("config"), keys())?;
+    let keys = || [key(), key()];
+    let mut unreadable = TestBackend::new(config(), keys())?;
     unreadable.unreadable.push((FileType::Config, CONFIG));
     for (be, says) in [(unreadable, "the storage failed"), (TestBackend::new(vec![7; 3], keys())?, "too short")] {
         let (opened, read, configs) = open(be)?;
@@ -296,8 +358,8 @@ fn a_config_that_cannot_be_used_ends_the_search() -> Result<()> {
 // a key file whose content isn't what it is named after is damaged, not a wrong password, and isn't tried: here its key
 // would open the repository
 fn a_key_file_that_does_not_match_its_name_is_not_used() -> Result<()> {
-    let mut be = TestBackend::new(fixture("config"), [])?;
-    be.add_key(Id::new([0; 32]), fixture("key1"))?;
+    let mut be = TestBackend::new(config(), [])?;
+    be.add_key(Id::new([0; 32]), key())?;
     let (opened, _, configs) = open(be)?;
     let (text, wrong_password) = opened.unwrap_err();
     assert!(!wrong_password && text.contains("1 key file(s) that can't be read or used") && text.contains("is damaged"), "{text}");
@@ -306,51 +368,65 @@ fn a_key_file_that_does_not_match_its_name_is_not_used() -> Result<()> {
 }
 
 #[rstest]
-// (the first two each ask for the most work one key file may, and together for all that an open does; the others for
+// (the first two each ask for the most work one key file may, 2^32, and together for all that an open does; the others for
 //  next to none)
 #[case::named_by_their_content(true)]
 #[case::named_to_be_listed_first(false)]
 // whoever can add files to the storage can't lock the password out with junk key files listed before the real one
 fn junk_keys_do_not_keep_the_real_one_from_being_tried(#[case] by_content: bool) -> Result<()> {
-    let cheap = key1_with("N", 2);
-    let junk: Vec<_> = [vec![key1_with("p", 128); 2], vec![cheap; 64], vec![NOT_A_KEY.to_vec(); 64]].concat();
+    let cheap = key_with("N", 2);
+    let junk: Vec<_> = [vec![key_with("p", 32); 2], vec![cheap; 64], vec![NOT_A_KEY.to_vec(); 64]].concat();
     let real = junk.len();
-    let mut be = TestBackend::new(fixture("config"), [])?;
+    let mut be = TestBackend::new(config(), [])?;
     for (n, key) in junk.into_iter().enumerate() {
         let n = u8::try_from(n)?;
         let (id, key) = if by_content { named(n, key) } else { (Id::new([n; 32]), key) };
         be.add_key(id, key)?;
     }
-    let (id, key) = named(u8::try_from(real)?, fixture("key1"));
+    let (id, key) = named(u8::try_from(real)?, key());
     be.add_key(id, key)?;
     assert_eq!(open(be)?.0, Ok(real));
     Ok(())
 }
 
-#[rstest]
-// (2^31 is a quarter of the work an open does in all; these are over the memory limit, so none is really done)
-#[case::all_tried(vec![costly_key(24); 4], &["4 key file(s) that can't be read or used"], None)]
-#[case::one_too_many(vec![costly_key(24); 5], &["4 key file(s) that can't be read or used"], Some(1))]
-// (the cheaper ones first, wherever they are listed: in listing order two would be left)
-#[case::cheapest_first(
-    [vec![costly_key(24); 4], vec![costly_key(23); 2]].concat(),
-    &["5 key file(s) that can't be read or used"],
-    Some(1)
-)]
-// (one over the limit for a single key file is refused without any work, so none is counted)
-#[case::refused(
-    [vec![key1_with("p", 1 << 20); 3], vec![costly_key(24); 4]].concat(),
-    &["7 key file(s) that can't be read or used"],
-    None
-)]
-// the work an open does over all key files is limited, and the error says that some weren't tried
-fn an_open_does_a_limited_amount_of_work(#[case] keys: Vec<Vec<u8>>, #[case] says: &[&str], #[case] not_tried: Option<u32>) -> Result<()> {
-    let (text, wrong_password) = open(TestBackend::new(fixture("config"), keys)?)?.0.unwrap_err();
-    assert!(!wrong_password && says.iter().all(|part| text.contains(part)), "{text}");
-    match not_tried {
-        Some(n) => assert!(text.contains(&format!("{n} key file(s) that were not tried")), "{text}"),
-        None => assert!(!text.contains("not tried"), "{text}"),
+#[test]
+// (each asks for a quarter of the work an open does in all, but for more memory than is allowed)
+// key files that are refused before any work is done count for none: the real one after them opens the repository
+fn refused_keys_count_for_no_work() -> Result<()> {
+    let keys = vec![costly_key(24); 9].into_iter().chain([key()]);
+    assert_eq!(open(TestBackend::new(config(), keys)?)?.0, Ok(9));
+    Ok(())
+}
+
+/// The lines logged by this test binary
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Logger;
+impl log::Log for Logger {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
     }
+    fn log(&self, record: &log::Record<'_>) {
+        LOGGED.lock().unwrap().push(format!("{} {}", record.level(), record.args()));
+    }
+    fn flush(&self) {}
+}
+
+#[test]
+// a key file that is passed over is warned about by its id and what is wrong, not with the text of the storage's error
+// or the file's content
+fn a_warning_does_not_quote_an_error() -> Result<()> {
+    log::set_logger(&Logger).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+    let odd = br#"{"kdf":"QUOTED-CONTENT","N":"QUOTED-CONTENT"}"#.to_vec();
+    let be = TestBackend::new(config(), [other_key(), odd, costly_key(24), key()])?.unreadable_keys([0]);
+    let warned: Vec<_> = be.keys[..3].iter().map(|id| format!("WARN key file {id} is passed over: ")).collect();
+    assert_eq!(open(be)?.0, Ok(3));
+    let logged = LOGGED.lock().unwrap();
+    for (start, what) in warned.iter().zip(["it can't be read", "it isn't a key file", "its scrypt parameters aren't supported"]) {
+        assert!(logged.contains(&format!("{start}{what}")), "{start}{what}: {logged:?}");
+    }
+    assert!(!logged.iter().any(|line| line.contains("the storage failed") || line.contains("QUOTED")), "{logged:?}");
     Ok(())
 }
 

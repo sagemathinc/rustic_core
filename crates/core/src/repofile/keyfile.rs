@@ -116,6 +116,22 @@ impl KeyFile {
     ///
     /// The generated key
     pub fn kdf_key(&self, passwd: &impl AsRef<[u8]>) -> RusticResult<Key> {
+        let params = self.kdf_params()?;
+
+        let mut key = [0; 64];
+        scrypt::scrypt(passwd.as_ref(), &self.salt, &params, &mut key).map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::Key,
+                "Output length invalid. Please check the key file and password.",
+                err,
+            )
+        })?;
+
+        Ok(Key::from_slice(&key))
+    }
+
+    /// The `scrypt` parameters, checked: no memory is allocated and no work done
+    fn kdf_params(&self) -> RusticResult<Params> {
         // scrypt allocates `128 * r * (N + p)` bytes and its runtime grows with `128 * r * N * p`
         let (n, r, p) = (u128::from(self.n), u128::from(self.r), u128::from(self.p));
         if n == 0
@@ -131,7 +147,7 @@ impl KeyFile {
             .attach_context("p", self.p.to_string()));
         }
 
-        let params = Params::new(
+        Params::new(
             log_2(self.n).map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::Internal,
@@ -148,18 +164,7 @@ impl KeyFile {
                 "Invalid scrypt parameters. Please check the key file and password.",
                 err,
             )
-        })?;
-
-        let mut key = [0; 64];
-        scrypt::scrypt(passwd.as_ref(), &self.salt, &params, &mut key).map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Key,
-                "Output length invalid. Please check the key file and password.",
-                err,
-            )
-        })?;
-
-        Ok(Key::from_slice(&key))
+        })
     }
 
     /// Extract a key from the data of the [`KeyFile`] using the given key.
@@ -419,17 +424,34 @@ pub(crate) fn key_from_backend<B: ReadBackend>(
     KeyFile::from_backend(be, id)?.key_from_password(passwd)
 }
 
-/// `sb cloud`: a key file that asks for more `scrypt` work than this is tried by [`find_key_for`] after the others. Ones
-/// created by rustic ask for `2^27`, by restic at most about `2^28`.
-const ORDINARY_SCRYPT_WORK: u128 = 1 << 28;
+/// `sb cloud`: the limits of [`find_key_for`].
+struct Limits {
+    /// A key file that asks for more `scrypt` work than this is tried after the others
+    ordinary_work: u128,
+    /// The most `scrypt` work over all key files
+    total_work: u128,
+    /// The most key files read
+    files: usize,
+    /// The largest key file read, in bytes
+    file_size: u32,
+    /// The longest salt used, in bytes: `scrypt` reads it again and again, which its work doesn't count
+    salt: usize,
+    /// After this many failed reads in a row, the search goes on only if the storage can still list the key files: each
+    /// read has used up its retries, and a file alone can be unreadable
+    failed_reads: usize,
+}
 
-/// `sb cloud`: the most `scrypt` work [`find_key_for`] does over all key files: that of 64 as rustic creates them,
-/// about 20 seconds. A count of files isn't limited: cheap ones could then use the limit up.
-const MAX_TOTAL_SCRYPT_WORK: u128 = 2 * constants::MAX_SCRYPT_WORK;
-
-/// `sb cloud`: [`find_key_for`] stops reading when it can't read this many key files in a row: it's likely the storage
-/// that fails, and each read has used up its retries.
-const MAX_FAILED_READS: usize = 3;
+/// Key files created by rustic have less than 1 KiB, a salt of 64 bytes and ask for `2^27` of work; those created by
+/// restic are alike, and may ask for up to about twice that. In all, an open does the work of 64 as rustic creates them,
+/// about 20 seconds. The limit on files is far above that, or cheap ones could use it up.
+const LIMITS: Limits = Limits {
+    ordinary_work: 1 << 27,
+    total_work: 2 * constants::MAX_SCRYPT_WORK,
+    files: 1024,
+    file_size: 64 * 1024,
+    salt: 128,
+    failed_reads: 3,
+};
 
 /// `sb cloud`: what [`find_key_for`] found out about the key files that didn't open the repository.
 #[derive(Default)]
@@ -445,8 +467,9 @@ struct KeySearch {
 }
 
 impl KeySearch {
-    fn unusable(&mut self, id: &KeyId, err: Box<RusticError>) {
-        warn!("key {id} can't be used: {}", err.display_log());
+    /// (The warning says which file and what kind of problem, never the error's text: that can quote the storage's answer)
+    fn unusable(&mut self, id: &KeyId, what: &'static str, err: Box<RusticError>) {
+        warn!("key file {id} is passed over: {what}");
         self.not_usable += 1;
         let _ = self.file_error.get_or_insert(err);
     }
@@ -457,17 +480,15 @@ impl KeySearch {
         id: KeyId,
         file: &KeyFile,
         passwd: &impl AsRef<[u8]>,
+        limits: &Limits,
         fits: &mut impl FnMut(Key) -> RusticResult<Option<T>>,
     ) -> RusticResult<Option<(Key, KeyId, T)>> {
-        let cost = file.scrypt_work();
-        // (one over the limit for a single key file is refused by `kdf_key`, before any work)
-        if cost <= constants::MAX_SCRYPT_WORK {
-            if self.work + cost > MAX_TOTAL_SCRYPT_WORK {
-                self.not_tried += 1;
-                return Ok(None); // (a cheaper one can still be tried)
-            }
-            self.work += cost;
+        let work = self.work + file.scrypt_work();
+        if work > limits.total_work {
+            self.not_tried += 1;
+            return Ok(None); // (a cheaper one can still be tried)
         }
+        self.work = work;
         match file.key_from_password(passwd) {
             Ok(key) => {
                 if let Some(found) = fits(key)? {
@@ -476,7 +497,7 @@ impl KeySearch {
                 self.opened += 1;
             }
             Err(err) if err.is_code("C001") => self.not_opened += 1,
-            Err(err) => self.unusable(&id, err),
+            Err(err) => self.unusable(&id, "its key can't be used", err),
         }
         Ok(None)
     }
@@ -517,7 +538,8 @@ impl KeySearch {
 /// over: it doesn't stop another one from opening the repository.
 ///
 /// Whoever can add files to the storage can add key files. One whose content doesn't hash to its name is passed over
-/// before any `scrypt` work, and costly ones can't use up the work the ordinary ones need.
+/// before any `scrypt` work, one whose parameters aren't allowed counts for none, and costly ones can't use up the work the
+/// ordinary ones need.
 ///
 /// `fits` gives `None` for a key that doesn't fit, and an error for what no other key would change.
 ///
@@ -526,27 +548,54 @@ impl KeySearch {
 /// * If listing the key files fails
 /// * If `fits` fails
 /// * If no key fits: `C002` when the password opened none and nothing else was wrong. Otherwise the error says all
-///   that was: keys that opened but didn't fit, key files that couldn't be used, key files not tried (the work is
-///   limited). When no key file could be read, the first read's error.
+///   that was: keys that opened but didn't fit, key files that couldn't be used, key files not tried (see
+///   [`Limits`]). When none was read and all
+///   that was wrong is failed reads, the first one's error.
 pub(crate) fn find_key_for<B: ReadBackend, T>(
+    be: &B,
+    passwd: &impl AsRef<[u8]>,
+    fits: impl FnMut(Key) -> RusticResult<Option<T>>,
+) -> RusticResult<(Key, KeyId, T)> {
+    find_key_within(&LIMITS, be, passwd, fits)
+}
+
+fn find_key_within<B: ReadBackend, T>(
+    limits: &Limits,
     be: &B,
     passwd: &impl AsRef<[u8]>,
     mut fits: impl FnMut(Key) -> RusticResult<Option<T>>,
 ) -> RusticResult<(Key, KeyId, T)> {
-    let ids = be.list(FileType::Key)?;
+    let files = be.list_with_size(FileType::Key)?;
     let mut search = KeySearch::default();
     let mut costly = Vec::new();
-    let mut failed_reads = 0;
-    for (n, id) in ids.iter().enumerate() {
-        if failed_reads == MAX_FAILED_READS {
-            search.not_tried += ids.len() - n;
+    let (mut reads, mut failed_reads) = (0, 0);
+    for (n, (id, size)) in files.iter().enumerate() {
+        let key_id = KeyId(*id);
+        if *size == 0 || *size > limits.file_size {
+            let err = RusticError::new(
+                ErrorKind::Key,
+                "Key file `{key_id}` has `{size}` bytes, which isn't the size of a key file.",
+            )
+            .attach_context("key_id", key_id.to_string())
+            .attach_context("size", size.to_string());
+            search.unusable(&key_id, "it doesn't have the size of a key file", err);
+            continue;
+        }
+        if reads == limits.files
+            || failed_reads == limits.failed_reads && be.list(FileType::Key).is_err()
+        {
+            search.not_tried += files.len() - n;
             break;
         }
-        let key_id = KeyId(*id);
-        let data = match be.read_full(FileType::Key, id) {
+        if failed_reads == limits.failed_reads {
+            failed_reads = 0;
+        }
+        reads += 1;
+        // (as many bytes as were listed: no more is held in memory, whatever is stored there)
+        let data = match be.read_partial(FileType::Key, id, false, 0, *size) {
             Ok(data) => data,
             Err(err) => {
-                warn!("key {key_id} can't be read: {}", err.display_log());
+                warn!("key file {key_id} is passed over: it can't be read");
                 failed_reads += 1;
                 search.not_usable += 1;
                 let _ = search.read_error.get_or_insert(err);
@@ -560,22 +609,38 @@ pub(crate) fn find_key_for<B: ReadBackend, T>(
                 "Key file `{key_id}` is damaged: its content doesn't match its name.",
             )
             .attach_context("key_id", key_id.to_string());
-            search.unusable(&key_id, err);
+            search.unusable(&key_id, "its content doesn't match its name", err);
             continue;
         }
-        match KeyFile::from_bytes(&data, &key_id) {
-            Ok(file) if file.scrypt_work() > ORDINARY_SCRYPT_WORK => costly.push((key_id, file)),
-            Ok(file) => {
-                if let Some(found) = search.try_file(key_id, &file, passwd, &mut fits)? {
-                    return Ok(found);
-                }
+        let file = match KeyFile::from_bytes(&data, &key_id) {
+            Ok(file) => file,
+            Err(err) => {
+                search.unusable(&key_id, "it isn't a key file", err);
+                continue;
             }
-            Err(err) => search.unusable(&key_id, err),
+        };
+        // (before it counts for any work: one that asks for what isn't allowed does none)
+        let params = file.kdf_params().and_then(|_| {
+            if file.salt.len() <= limits.salt {
+                return Ok(());
+            }
+            Err(RusticError::new(
+                ErrorKind::Key,
+                "The salt of key file `{key_id}` is too long.",
+            )
+            .attach_context("key_id", key_id.to_string()))
+        });
+        if let Err(err) = params {
+            search.unusable(&key_id, "its scrypt parameters aren't supported", err);
+        } else if file.scrypt_work() > limits.ordinary_work {
+            costly.push((key_id, file));
+        } else if let Some(found) = search.try_file(key_id, &file, passwd, limits, &mut fits)? {
+            return Ok(found);
         }
     }
     costly.sort_by_key(|(_, file)| file.scrypt_work());
     for (key_id, file) in &costly {
-        if let Some(found) = search.try_file(*key_id, file, passwd, &mut fits)? {
+        if let Some(found) = search.try_file(*key_id, file, passwd, limits, &mut fits)? {
             return Ok(found);
         }
     }
@@ -634,6 +699,7 @@ pub(crate) fn find_key_in_backend<B: ReadBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Id;
 
     #[test]
     // (from_keys would panic on it)
@@ -649,5 +715,82 @@ mod tests {
             assert!(err.to_string().contains("malformed"), "{err}");
         }
         Ok(())
+    }
+
+    /// Key files by id, in listing order
+    #[derive(Debug, Default)]
+    struct Keys(std::collections::BTreeMap<Id, bytes::Bytes>);
+
+    impl ReadBackend for Keys {
+        fn location(&self) -> String {
+            String::new()
+        }
+        fn list_with_size(&self, _: FileType) -> RusticResult<Vec<(Id, u32)>> {
+            Ok(self.0.iter().map(|(id, data)| (*id, u32::try_from(data.len()).unwrap())).collect())
+        }
+        fn read_full(&self, _: FileType, _: &Id) -> RusticResult<bytes::Bytes> {
+            unimplemented!()
+        }
+        fn read_partial(&self, _: FileType, id: &Id, _: bool, offset: u32, length: u32) -> RusticResult<bytes::Bytes> {
+            Ok(self.0[id].slice(offset as usize..(offset + length) as usize))
+        }
+        fn warmup_path(&self, _: FileType, _: &Id) -> String {
+            unimplemented!()
+        }
+    }
+
+    /// A key file of `password` with `2^(log_n + 10)` of scrypt work, all of it allowed
+    fn key_file(password: &str, log_n: u32) -> KeyFile {
+        let mut file = KeyFile::generate(Key::new(), &password, None, None, false).unwrap();
+        (file.n, file.r, file.p) = (1 << log_n, 8, 1);
+        let master = serde_json::to_vec(&MasterKey::new()).unwrap();
+        file.data = file.kdf_key(&password).unwrap().encrypt_data(&master).unwrap();
+        file
+    }
+
+    /// The place in `files`, listed in this order, of the one that opens with the password `right`; or the error
+    fn search(limits: &Limits, files: &[KeyFile]) -> Result<usize, String> {
+        let mut keys = Keys::default();
+        let mut ids = Vec::new();
+        for (n, file) in files.iter().enumerate() {
+            let mut data = serde_json::to_vec(file).unwrap();
+            // (spaces, which JSON allows, until the hash begins with the place)
+            while !hash(&data).to_hex().starts_with(&format!("{n:02x}")) {
+                data.push(b' ');
+            }
+            ids.push(hash(&data));
+            let _ = keys.0.insert(hash(&data), data.into());
+        }
+        find_key_within(limits, &keys, &"right", |_| Ok(Some(())))
+            .map(|(_, id, ())| ids.iter().position(|i| *i == *id).unwrap())
+            .map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn the_work_over_all_key_files_is_limited_and_costly_ones_come_last() {
+        // (2^14 is ordinary; an open does 2^18 in all)
+        let limits = Limits { ordinary_work: 1 << 14, total_work: 1 << 18, files: 100, ..LIMITS };
+        let wrong = |log_n| key_file("wrong", log_n);
+        let not_tried = |n: usize| move |err: &String| err.contains(&format!("{n} key file(s) that were not tried"));
+
+        // costly ones listed first, with all the work there is: the ordinary one is tried before them
+        assert_eq!(search(&limits, &[wrong(8), wrong(7), key_file("right", 4)]), Ok(2));
+        // a costly one that is right, listed after a costlier one that would leave too little
+        assert_eq!(search(&limits, &[wrong(8), key_file("right", 7)]), Ok(1));
+        // exactly all the work, and then one more
+        assert_eq!(search(&limits, &[wrong(7), key_file("right", 7)]), Ok(1));
+        let err = search(&limits, &[wrong(7), wrong(7), key_file("right", 7)]).unwrap_err();
+        assert!(not_tried(1)(&err), "{err}");
+        // ordinary ones use the work up too
+        let mut files: Vec<_> = (0..16).map(|_| wrong(4)).collect();
+        files.push(key_file("right", 4));
+        assert!(search(&limits, &files).is_err_and(|err| not_tried(1)(&err)));
+        // one with too much for what is left is passed over, not the end: a cheaper one after it is tried
+        files.splice(14..16, [wrong(3), wrong(4), key_file("right", 3)]);
+        assert_eq!(search(&limits, &files), Ok(16));
+        // the number of files read is limited
+        let few = Limits { files: 2, ..limits };
+        assert_eq!(search(&few, &[wrong(4), key_file("right", 4)]), Ok(1));
+        assert!(search(&few, &[wrong(4), wrong(4), key_file("right", 4)]).is_err_and(|err| not_tried(1)(&err)));
     }
 }
