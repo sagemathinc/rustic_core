@@ -1,4 +1,5 @@
 use jiff::Zoned;
+use log::warn;
 use rand::{Rng, rng};
 use scrypt::Params;
 use serde_derive::{Deserialize, Serialize};
@@ -6,7 +7,7 @@ use serde_with::{base64::Base64, serde_as, skip_serializing_none};
 
 use crate::{
     backend::{FileType, ReadBackend},
-    crypto::{CryptoKey, aespoly1305::Key},
+    crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
     error::{ErrorKind, RusticError, RusticResult},
     impl_repoid,
     repofile::{RepoFile, RusticTime},
@@ -94,6 +95,11 @@ impl RepoFile for KeyFile {
 }
 
 impl KeyFile {
+    /// The work `scrypt` does for this key file (see [`constants::MAX_SCRYPT_WORK`])
+    fn scrypt_work(&self) -> u128 {
+        128 * u128::from(self.r) * u128::from(self.n) * u128::from(self.p)
+    }
+
     /// Generate a Key using the key derivation function from [`KeyFile`] and a given password
     ///
     /// # Arguments
@@ -114,7 +120,7 @@ impl KeyFile {
         let (n, r, p) = (u128::from(self.n), u128::from(self.r), u128::from(self.p));
         if n == 0
             || 128 * r * (n + p) > constants::MAX_SCRYPT_MEMORY
-            || 128 * r * n * p > constants::MAX_SCRYPT_WORK
+            || self.scrypt_work() > constants::MAX_SCRYPT_WORK
         {
             return Err(RusticError::new(
                 ErrorKind::Key,
@@ -173,17 +179,17 @@ impl KeyFile {
     pub fn key_from_data(&self, key: &Key) -> RusticResult<Key> {
         let dec_data = key.decrypt_data(&self.data)?;
 
-        let key = serde_json::from_slice::<MasterKey>(&dec_data)
-            .map_err(|err| {
-                RusticError::with_source(
+        // (what is wrong isn't told: the message could quote the key)
+        serde_json::from_slice::<MasterKey>(&dec_data)
+            .ok()
+            .filter(|key| (key.encrypt.len(), key.mac.k.len(), key.mac.r.len()) == (32, 16, 16))
+            .map(|key| key.key())
+            .ok_or_else(|| {
+                RusticError::new(
                     ErrorKind::Key,
-                    "Deserializing master key from slice failed. Please check the key file.",
-                    err,
+                    "The master key in the key file is malformed. Please check the key file.",
                 )
-            })?
-            .key();
-
-        Ok(key)
+            })
     }
 
     /// Extract a key from the data of the [`KeyFile`] using the key
@@ -284,9 +290,12 @@ impl KeyFile {
     ///
     /// The [`KeyFile`] read from the backend
     fn from_backend<B: ReadBackend>(be: &B, id: &KeyId) -> RusticResult<Self> {
-        let data = be.read_full(FileType::Key, id)?;
+        Self::from_bytes(&be.read_full(FileType::Key, id)?, id)
+    }
 
-        serde_json::from_slice(&data).map_err(|err| {
+    /// The [`KeyFile`] with this content; `id` is for the error.
+    fn from_bytes(data: &[u8], id: &KeyId) -> RusticResult<Self> {
+        serde_json::from_slice(data).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::Key,
                 "Couldn't deserialize the data for key `{key_id}`.",
@@ -410,22 +419,114 @@ pub(crate) fn key_from_backend<B: ReadBackend>(
     KeyFile::from_backend(be, id)?.key_from_password(passwd)
 }
 
-/// `sb cloud`: every key the password opens, in listing order (a key file the password doesn't open is skipped). Empty
-/// when none does.
+/// `sb cloud`: the most key files [`find_key_for`] tries.
+const MAX_KEYS_TRIED: usize = 64;
+
+/// `sb cloud`: the most `scrypt` work [`find_key_for`] does over all key files: that of 64 as rustic creates them,
+/// about 20 seconds.
+const MAX_TOTAL_SCRYPT_WORK: u128 = 2 * constants::MAX_SCRYPT_WORK;
+
+/// `sb cloud`: [`find_key_for`] stops when it can't read this many key files in a row: it's likely the storage that
+/// fails, and each read has used up its retries.
+const MAX_FAILED_READS: usize = 3;
+
+/// `sb cloud`: the first key, in listing order, that the password opens and that `fits`, with what `fits` returned.
+/// The key files after it aren't read. One that can't be read or used, or whose key doesn't fit, is passed over: it
+/// doesn't stop another one from opening the repository.
+///
+/// `fits` gives `None` for a key that doesn't fit, and an error for what no other key would change.
 ///
 /// # Errors
 ///
-/// * If listing the key files fails, or reading one fails other than by a wrong password
-pub(crate) fn find_keys_in_backend<B: ReadBackend>(be: &B, passwd: &impl AsRef<[u8]>) -> RusticResult<Vec<(Key, KeyId)>> {
-    let mut keys = Vec::new();
-    for id in be.list(FileType::Key)? {
-        match key_from_backend(be, &id.into(), passwd) {
-            Ok(key) => keys.push((key, KeyId(id))),
-            Err(err) if err.is_code("C001") => {}
-            Err(err) => return Err(err),
+/// * If listing the key files fails
+/// * If `fits` fails
+/// * If no key fits: `C002` when the password opened none and nothing else was wrong. Otherwise the error says all
+///   that was: keys that opened but didn't fit, key files that couldn't be used, key files not tried (their number and
+///   cost are limited). When no key file could be read, the first read's error.
+pub(crate) fn find_key_for<B: ReadBackend, T>(
+    be: &B,
+    passwd: &impl AsRef<[u8]>,
+    mut fits: impl FnMut(Key) -> RusticResult<Option<T>>,
+) -> RusticResult<(Key, KeyId, T)> {
+    let ids = be.list(FileType::Key)?;
+    let (mut tried, mut work, mut failed_reads) = (0, 0, 0);
+    let (mut opened, mut not_opened, mut not_usable) = (0, 0, 0);
+    let (mut read_error, mut file_error) = (None, None);
+    for id in ids.iter().take(MAX_KEYS_TRIED) {
+        if failed_reads == MAX_FAILED_READS {
+            break;
+        }
+        let key_id = KeyId(*id);
+        let data = match be.read_full(FileType::Key, id) {
+            Ok(data) => data,
+            Err(err) => {
+                warn!("key {key_id} can't be read: {}", err.display_log());
+                tried += 1;
+                failed_reads += 1;
+                not_usable += 1;
+                let _ = read_error.get_or_insert(err);
+                continue;
+            }
+        };
+        failed_reads = 0;
+        let file = KeyFile::from_bytes(&data, &key_id);
+        // (one over the limit for a single key file is refused below, before any work)
+        let cost = file.as_ref().map_or(0, KeyFile::scrypt_work);
+        if cost <= constants::MAX_SCRYPT_WORK {
+            if work + cost > MAX_TOTAL_SCRYPT_WORK {
+                continue; // (a cheaper one can still be tried)
+            }
+            work += cost;
+        }
+        tried += 1;
+        match file.and_then(|file| file.key_from_password(passwd)) {
+            Ok(key) => match fits(key)? {
+                Some(found) => return Ok((key, key_id, found)),
+                None => opened += 1,
+            },
+            Err(err) if err.is_code("C001") && hash(&data) == *id => not_opened += 1,
+            Err(mut err) => {
+                if err.is_code("C001") {
+                    // (its name is the hash of what was written: this isn't it, so nothing says the password is wrong)
+                    err = RusticError::new(
+                        ErrorKind::Key,
+                        "Key file `{key_id}` is damaged: its content doesn't match its name.",
+                    )
+                    .attach_context("key_id", key_id.to_string());
+                }
+                warn!("key {key_id} can't be used: {}", err.display_log());
+                not_usable += 1;
+                let _ = file_error.get_or_insert(err);
+            }
         }
     }
-    Ok(keys)
+
+    if opened + not_opened == 0 && file_error.is_none() {
+        if let Some(err) = read_error {
+            return Err(err); // (no key file could be read at all: this says nothing about the password)
+        }
+    }
+    let not_tried = ids.len() - tried;
+    let reasons: Vec<_> = [
+        (not_opened, "key file(s) it doesn't open"),
+        (opened, "key file(s) it opens, but whose key doesn't decrypt the config file"),
+        (not_usable, "key file(s) that can't be read or used"),
+        (not_tried, "key file(s) that were not tried"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    if opened + not_usable + not_tried == 0 {
+        return Err(no_key_for_password());
+    }
+    let msg = "The repository couldn't be opened with the given password. It has {reasons}.";
+    // (a file that couldn't be read says more than one that was read and is no key file: it may be the right one)
+    Err(match read_error.or(file_error) {
+        Some(err) => RusticError::with_source(ErrorKind::Key, msg, err),
+        None => RusticError::new(ErrorKind::Key, msg),
+    }
+    .attach_context("reasons", reasons.join(", ")))
 }
 
 /// The error for a password that opens no key file (as [`find_key_in_backend`] gives it).
@@ -453,7 +554,7 @@ pub(crate) fn no_key_for_password() -> Box<RusticError> {
 /// # Returns
 ///
 /// The found key
-#[allow(dead_code)] // (open uses find_keys_in_backend; kept for upstream)
+#[allow(dead_code)] // (open uses find_key_for; kept for upstream)
 pub(crate) fn find_key_in_backend<B: ReadBackend>(
     be: &B,
     passwd: &impl AsRef<[u8]>,
@@ -474,5 +575,26 @@ pub(crate) fn find_key_in_backend<B: ReadBackend>(
             ErrorKind::Credentials,
             "The password that has been entered, seems to be incorrect. No suitable key found for the given password. Please check your password and try again.",
         ).attach_error_code("C002"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    // (from_keys would panic on it)
+    fn a_master_key_of_a_wrong_length_is_an_error() -> RusticResult<()> {
+        let password = "test";
+        let mut file = KeyFile::generate(Key::new(), &password, None, None, false)?;
+        assert!(file.key_from_password(&password).is_ok());
+        let kdf_key = file.kdf_key(&password)?;
+        for (encrypt, k, r) in [(31, 16, 16), (32, 15, 16), (32, 16, 17)] {
+            let key = MasterKey { mac: Mac { k: vec![0; k], r: vec![0; r] }, encrypt: vec![0; encrypt] };
+            file.data = kdf_key.encrypt_data(&serde_json::to_vec(&key).unwrap())?;
+            let err = file.key_from_password(&password).unwrap_err();
+            assert!(err.to_string().contains("malformed"), "{err}");
+        }
+        Ok(())
     }
 }

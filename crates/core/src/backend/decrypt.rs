@@ -529,6 +529,28 @@ impl<C: CryptoKey> DecryptBackend<C> {
     }
 }
 
+impl<C: CryptoKey> DecryptBackend<C> {
+    /// `sb cloud`: the encrypted file `id` from its stored bytes `data`, as `get_file` gives it, without reading it;
+    /// `None` if they aren't encrypted with this key (or are damaged: the MAC can't tell).
+    ///
+    /// # Errors
+    ///
+    /// * If the key decrypts `data` to what isn't this type of file, or `data` is too short to be encrypted
+    pub(crate) fn file_from_bytes<F: RepoFile>(&self, id: &F::Id, data: &[u8]) -> RusticResult<Option<F>> {
+        let data = match self.decrypt_file(data) {
+            Err(err) if err.is_code("C001") => return Ok(None),
+            result => result.map_err(|err| {
+                RusticError::with_source(ErrorKind::Cryptography, "error processing {tpe}:{id}", err)
+                    .attach_context("tpe", F::TYPE.to_string())
+                    .attach_context("id", id.to_string())
+            })?,
+        };
+        serde_json::from_slice(&data).map(Some).map_err(|err| {
+            RusticError::with_source(ErrorKind::Internal, "Failed to deserialize file from JSON.", err)
+        })
+    }
+}
+
 impl<C: CryptoKey> DecryptWriteBackend for DecryptBackend<C> {
     /// The type of the key.
     type Key = C;

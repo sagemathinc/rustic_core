@@ -65,7 +65,7 @@ use crate::{
     repofile::{
         ConfigFile, KeyId, PathList, RepoFile, RepoId, SnapshotFile, SnapshotSummary, Tree,
         configfile::ConfigId,
-        keyfile::{MasterKey, find_keys_in_backend, no_key_for_password},
+        keyfile::{MasterKey, find_key_for},
         snapshotfile::SnapshotId,
     },
     repository::{
@@ -425,32 +425,24 @@ impl<S> Repository<S> {
         // sb cloud: the key is the one whose master key decrypts the config. A repository can hold another key the
         // password also opens, wrapping a master key nothing was encrypted with for the config (two inits at once
         // each wrote one); taking the first key the password opens would then fail on the config, or not, by listing
-        // order. Every key the password opens is tried, in listing order, until one decrypts the config.
+        // order. The keys are tried one at a time, in listing order, until one decrypts the config; the config is
+        // read once.
         let (key, key_id, mut config): (Key, Option<KeyId>, ConfigFile) = match credentials {
             Credentials::Password(password) => {
-                let candidates = if use_hot {
-                    find_keys_in_backend(&self.be, &password)?
-                } else {
-                    find_keys_in_backend(&self.be_cold, &password)?
+                let mut data = None;
+                let fits = |key| {
+                    let data = match &data {
+                        Some(data) => data,
+                        None => data.insert(be.read_full(FileType::Config, &config_id)?),
+                    };
+                    DecryptBackend::new(be.clone(), key).file_from_bytes(&config_id, data)
                 };
-                let mut first_err = None;
-                let mut found = None;
-                for (key, key_id) in candidates {
-                    match DecryptBackend::new(be.clone(), key).get_file::<ConfigFile>(&config_id) {
-                        Ok(config) => {
-                            found = Some((key, Some(key_id), config));
-                            break;
-                        }
-                        Err(e) => {
-                            let _ = first_err.get_or_insert(e);
-                        }
-                    }
-                }
-                match (found, first_err) {
-                    (Some(f), _) => f,
-                    (None, Some(e)) => return Err(e),
-                    (None, None) => return Err(no_key_for_password()),
-                }
+                let (key, key_id, config) = if use_hot {
+                    find_key_for(&self.be, &password, fits)?
+                } else {
+                    find_key_for(&self.be_cold, &password, fits)?
+                };
+                (key, Some(key_id), config)
             }
             Credentials::Masterkey(key) => {
                 let key = key.key();
