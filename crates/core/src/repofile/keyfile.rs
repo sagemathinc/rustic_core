@@ -100,6 +100,12 @@ impl KeyFile {
         128 * u128::from(self.r) * u128::from(self.n) * u128::from(self.p)
     }
 
+    /// The work [`find_key_for`] counts for this key file: `scrypt`'s, but at least that of `N = 16`. For a smaller `N`,
+    /// the hashing before and after the part that `N` repeats is what takes the time.
+    fn counted_work(&self) -> u128 {
+        128 * u128::from(self.r) * u128::from(self.n.max(16)) * u128::from(self.p)
+    }
+
     /// Generate a Key using the key derivation function from [`KeyFile`] and a given password
     ///
     /// # Arguments
@@ -436,8 +442,8 @@ struct Limits {
     file_size: u32,
     /// The longest salt used, in bytes: `scrypt` reads it again and again, which its work doesn't count
     salt: usize,
-    /// After this many failed reads in a row, the search goes on only if the storage can still list the key files: each
-    /// read has used up its retries, and a file alone can be unreadable
+    /// After this many failed reads in a row, the search goes on only if the config file can be found, which is one small
+    /// request: each read has used up its retries, and a key file alone can be unreadable
     failed_reads: usize,
 }
 
@@ -483,7 +489,7 @@ impl KeySearch {
         limits: &Limits,
         fits: &mut impl FnMut(Key) -> RusticResult<Option<T>>,
     ) -> RusticResult<Option<(Key, KeyId, T)>> {
-        let work = self.work + file.scrypt_work();
+        let work = self.work + file.counted_work();
         if work > limits.total_work {
             self.not_tried += 1;
             return Ok(None); // (a cheaper one can still be tried)
@@ -568,7 +574,7 @@ fn find_key_within<B: ReadBackend, T>(
     let files = be.list_with_size(FileType::Key)?;
     let mut search = KeySearch::default();
     let mut costly = Vec::new();
-    let (mut reads, mut failed_reads) = (0, 0);
+    let (mut reads, mut failed_reads, mut storage_fails) = (0, 0, false);
     for (n, (id, size)) in files.iter().enumerate() {
         let key_id = KeyId(*id);
         if *size == 0 || *size > limits.file_size {
@@ -581,14 +587,13 @@ fn find_key_within<B: ReadBackend, T>(
             search.unusable(&key_id, "it doesn't have the size of a key file", err);
             continue;
         }
-        if reads == limits.files
-            || failed_reads == limits.failed_reads && be.list(FileType::Key).is_err()
-        {
-            search.not_tried += files.len() - n;
-            break;
-        }
         if failed_reads == limits.failed_reads {
             failed_reads = 0;
+            storage_fails = !be.list(FileType::Config).is_ok_and(|ids| !ids.is_empty());
+        }
+        if storage_fails || reads == limits.files {
+            search.not_tried += files.len() - n;
+            break;
         }
         reads += 1;
         // (as many bytes as were listed: no more is held in memory, whatever is stored there)
@@ -632,13 +637,13 @@ fn find_key_within<B: ReadBackend, T>(
         });
         if let Err(err) = params {
             search.unusable(&key_id, "its scrypt parameters aren't supported", err);
-        } else if file.scrypt_work() > limits.ordinary_work {
+        } else if file.counted_work() > limits.ordinary_work {
             costly.push((key_id, file));
         } else if let Some(found) = search.try_file(key_id, &file, passwd, limits, &mut fits)? {
             return Ok(found);
         }
     }
-    costly.sort_by_key(|(_, file)| file.scrypt_work());
+    costly.sort_by_key(|(_, file)| file.counted_work());
     for (key_id, file) in &costly {
         if let Some(found) = search.try_file(*key_id, file, passwd, limits, &mut fits)? {
             return Ok(found);
@@ -768,29 +773,33 @@ mod tests {
 
     #[test]
     fn the_work_over_all_key_files_is_limited_and_costly_ones_come_last() {
-        // (2^14 is ordinary; an open does 2^18 in all)
-        let limits = Limits { ordinary_work: 1 << 14, total_work: 1 << 18, files: 100, ..LIMITS };
+        // (2^15 is ordinary; an open does 2^19 in all)
+        let limits = Limits { ordinary_work: 1 << 15, total_work: 1 << 19, files: 100, ..LIMITS };
         let wrong = |log_n| key_file("wrong", log_n);
         let not_tried = |n: usize| move |err: &String| err.contains(&format!("{n} key file(s) that were not tried"));
 
         // costly ones listed first, with all the work there is: the ordinary one is tried before them
-        assert_eq!(search(&limits, &[wrong(8), wrong(7), key_file("right", 4)]), Ok(2));
+        assert_eq!(search(&limits, &[wrong(9), wrong(8), key_file("right", 5)]), Ok(2));
         // a costly one that is right, listed after a costlier one that would leave too little
-        assert_eq!(search(&limits, &[wrong(8), key_file("right", 7)]), Ok(1));
+        assert_eq!(search(&limits, &[wrong(9), key_file("right", 8)]), Ok(1));
         // exactly all the work, and then one more
-        assert_eq!(search(&limits, &[wrong(7), key_file("right", 7)]), Ok(1));
-        let err = search(&limits, &[wrong(7), wrong(7), key_file("right", 7)]).unwrap_err();
+        assert_eq!(search(&limits, &[wrong(8), key_file("right", 8)]), Ok(1));
+        let err = search(&limits, &[wrong(8), wrong(8), key_file("right", 8)]).unwrap_err();
         assert!(not_tried(1)(&err), "{err}");
         // ordinary ones use the work up too
-        let mut files: Vec<_> = (0..16).map(|_| wrong(4)).collect();
-        files.push(key_file("right", 4));
+        let mut files: Vec<_> = (0..16).map(|_| wrong(5)).collect();
+        files.push(key_file("right", 5));
         assert!(search(&limits, &files).is_err_and(|err| not_tried(1)(&err)));
         // one with too much for what is left is passed over, not the end: a cheaper one after it is tried
-        files.splice(14..16, [wrong(3), wrong(4), key_file("right", 3)]);
+        files.splice(14..16, [wrong(4), wrong(5), key_file("right", 4)]);
         assert_eq!(search(&limits, &files), Ok(16));
+        // a tiny N doesn't make one cheaper than N = 16 (2^14 of work)
+        let mut files: Vec<_> = (0..32).map(|_| wrong(1)).collect();
+        files.push(key_file("right", 1));
+        assert!(search(&limits, &files).is_err_and(|err| not_tried(1)(&err)));
         // the number of files read is limited
         let few = Limits { files: 2, ..limits };
-        assert_eq!(search(&few, &[wrong(4), key_file("right", 4)]), Ok(1));
-        assert!(search(&few, &[wrong(4), wrong(4), key_file("right", 4)]).is_err_and(|err| not_tried(1)(&err)));
+        assert_eq!(search(&few, &[wrong(5), key_file("right", 5)]), Ok(1));
+        assert!(search(&few, &[wrong(5), wrong(5), key_file("right", 5)]).is_err_and(|err| not_tried(1)(&err)));
     }
 }

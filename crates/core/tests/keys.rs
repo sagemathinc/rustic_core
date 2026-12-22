@@ -96,8 +96,8 @@ struct TestBackend {
     /// The key files, in listing order; the tests name them by their place here
     keys: Vec<Id>,
     unreadable: Vec<(FileType, Id)>,
-    /// The key files can be listed only this many times (None: always)
-    lists: Mutex<Option<usize>>,
+    /// The config can be found only this many times (None: always)
+    finds: Mutex<Option<usize>>,
     read: Mutex<Vec<(FileType, Id)>>,
 }
 
@@ -143,7 +143,7 @@ impl ReadBackend for TestBackend {
         self.be.location()
     }
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
-        if let (FileType::Key, Some(left)) = (tpe, self.lists.lock().unwrap().as_mut()) {
+        if let (FileType::Config, Some(left)) = (tpe, self.finds.lock().unwrap().as_mut()) {
             *left = left.checked_sub(1).ok_or_else(|| RusticError::new(ErrorKind::Backend, "the listing failed"))?;
         }
         let mut list = self.be.list_with_size(tpe)?;
@@ -272,10 +272,10 @@ fn a_good_key_opens_after_unreadable_ones() -> Result<()> {
     let (opened, read, _) = open(be()?.unreadable_keys(0..7))?;
     assert_eq!((opened, read), (Ok(7), (0..8).collect()));
 
-    // the storage fails after the first listing: three reads show it, and no more are made
-    let failing = |lists| -> Result<_> {
+    // the storage fails once the open has found the config: three reads show it, and no more are made
+    let failing = |finds| -> Result<_> {
         let be = be()?.unreadable_keys(1..8);
-        *be.lists.lock().unwrap() = Some(lists);
+        *be.finds.lock().unwrap() = Some(finds);
         open(be)
     };
     let (opened, read, _) = failing(1)?;
