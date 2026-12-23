@@ -6,6 +6,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     num::TryFromIntError,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use bytes::Bytes;
@@ -145,6 +146,31 @@ pub enum LocalDestinationErrorKind {
 
 pub(crate) type LocalDestinationResult<T> = Result<T, LocalDestinationErrorKind>;
 
+/// Whether the special file `node` is at `filename` already: a symlink with the same target, or an entry of the same kind
+/// (and, for a device, the same number).
+#[cfg(not(windows))]
+fn is_special_there(filename: &Path, node: &Node) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if !node.is_special() {
+        return false;
+    }
+    let Ok(there) = fs::symlink_metadata(filename) else {
+        return false;
+    };
+    let kind = there.file_type();
+    match &node.node_type {
+        NodeType::Symlink { .. } => {
+            kind.is_symlink()
+                && fs::read_link(filename).is_ok_and(|to| to == node.node_type.to_link())
+        }
+        NodeType::Dev { device } => kind.is_block_device() && there.rdev() == *device,
+        NodeType::Chardev { device } => kind.is_char_device() && there.rdev() == *device,
+        NodeType::Fifo => kind.is_fifo(),
+        NodeType::Socket => kind.is_socket(),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug)]
 /// Local destination, used when restoring.
 pub struct LocalDestination {
@@ -152,6 +178,31 @@ pub struct LocalDestination {
     path: PathBuf,
     /// Whether we expect a single file as destination.
     is_file: bool,
+    /// What a restore into it couldn't restore, shared by its clones.
+    problems: Arc<Mutex<RestoreProblems>>,
+}
+
+/// An entry that a restore which isn't strict left other than it is in the snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreProblem {
+    /// The entry, relative to the destination.
+    pub path: PathBuf,
+    /// What failed ("create special file", "set permissions", ...), each with its error.
+    pub failed: Vec<(&'static str, String)>,
+}
+
+/// The entries that restores into a [`LocalDestination`] left other than they are in the snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreProblems {
+    /// How many there are.
+    pub total: u64,
+    /// The first [`RestoreProblems::LISTED`] of them, in no particular order.
+    pub first: Vec<RestoreProblem>,
+}
+
+impl RestoreProblems {
+    /// How many are listed: the rest are only counted, so that a restore of any size keeps little in memory.
+    pub const LISTED: usize = 100;
 }
 
 impl LocalDestination {
@@ -197,7 +248,32 @@ impl LocalDestination {
             }
         }
 
-        Ok(Self { path, is_file })
+        Ok(Self {
+            path,
+            is_file,
+            problems: Arc::default(),
+        })
+    }
+
+    /// The entries that restores into this destination (and its clones) couldn't restore completely, so far. A strict
+    /// restore fails instead.
+    #[must_use]
+    pub fn restore_problems(&self) -> RestoreProblems {
+        self.problems
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn add_restore_problem(&self, problem: RestoreProblem) {
+        let mut problems = self
+            .problems
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        problems.total += 1;
+        if problems.first.len() < RestoreProblems::LISTED {
+            problems.first.push(problem);
+        }
     }
 
     /// Path to the given item (relative to the base path)
@@ -751,7 +827,8 @@ impl LocalDestination {
     ///
     /// # Errors
     ///
-    /// * If the symlink could not be created.
+    /// * If the symlink could not be created. (One that is there already with the same target is taken as created, and so
+    ///   is a device, FIFO or socket of the same kind and number.)
     /// * If the device could not be converted to the correct type.
     /// * If the device could not be created.
     pub(crate) fn create_special(
@@ -760,6 +837,9 @@ impl LocalDestination {
         node: &Node,
     ) -> LocalDestinationResult<()> {
         let filename = self.path(item)?;
+        if is_special_there(&filename, node) {
+            return Ok(());
+        }
 
         match &node.node_type {
             NodeType::Symlink { .. } => {

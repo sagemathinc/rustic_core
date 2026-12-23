@@ -16,7 +16,7 @@ use crate::{
     backend::{
         FileType, ReadBackend,
         decrypt::DecryptReadBackend,
-        local_destination::{LocalDestination, LocalDestinationResult},
+        local_destination::{LocalDestination, LocalDestinationResult, RestoreProblem},
         node::{Node, NodeType},
     },
     blob::{BlobLocation, BlobLocations},
@@ -1195,7 +1195,13 @@ pub(crate) fn set_metadata(
     node: &Node,
 ) -> RusticResult<()> {
     debug!("setting metadata for {}", path.display());
-    let check = |action, result| check_restore_metadata(opts.strict, path, action, result);
+    let mut failed = Vec::new();
+    let mut check = |action, result| -> RusticResult<()> {
+        if let Some(error) = check_restore_metadata(opts.strict, path, action, result)? {
+            failed.push((action, error));
+        }
+        Ok(())
+    };
     check("create special file", dest.create_special(path, node))?;
     match (opts.no_ownership, opts.numeric_id) {
         (true, _) => {}
@@ -1224,6 +1230,12 @@ pub(crate) fn set_metadata(
     )?;
     check("set permissions", dest.set_permission(path, node))?;
     check("set file times", dest.set_times(path, &node.meta))?;
+    if !failed.is_empty() {
+        dest.add_restore_problem(RestoreProblem {
+            path: path.clone(),
+            failed,
+        });
+    }
     Ok(())
 }
 
@@ -1237,12 +1249,13 @@ fn check_removal(path: &std::path::Path, action: &str, result: LocalDestinationR
     })
 }
 
+/// The error of a step that failed (logged), or None; in a strict restore, that is the restore's error.
 fn check_restore_metadata(
     strict: bool,
     path: &std::path::Path,
     action: &str,
     result: LocalDestinationResult<()>,
-) -> RusticResult<()> {
+) -> RusticResult<Option<String>> {
     if let Err(err) = result {
         if strict {
             return Err(RusticError::with_source(
@@ -1254,8 +1267,9 @@ fn check_restore_metadata(
             .attach_context("path", path.display().to_string()));
         }
         warn!("restore {}: {action} failed: {err}", path.display());
+        return Ok(Some(err.to_string()));
     }
-    Ok(())
+    Ok(None)
 }
 
 struct PackInfo {

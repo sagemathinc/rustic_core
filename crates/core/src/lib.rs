@@ -141,7 +141,7 @@ pub use crate::{
         childstdout::ChildStdoutSource,
         decrypt::{compression_level_range, max_compression_level},
         ignore::{LocalSource, LocalSourceFilterOptions, LocalSourceSaveOptions},
-        local_destination::LocalDestination,
+        local_destination::{LocalDestination, RestoreProblem, RestoreProblems},
         node::{
             last_modified_node,
             modification::{

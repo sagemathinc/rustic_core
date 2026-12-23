@@ -199,7 +199,71 @@ fn strict_restore_reports_metadata_failure(set_up_repo: Result<RepoOpen>) -> Res
             })
         });
         assert_eq!(repo.restore(plan, &opts, modified, &dest).is_err(), strict);
+        // (a restore that isn't strict says which entries, and what failed)
+        let problems = dest.restore_problems();
+        assert_eq!(problems.total, u64::from(!strict));
+        if let [problem] = &problems.first[..] {
+            assert!(problem.path.ends_with("file"), "{problem:?}");
+            assert_eq!(problem.failed.len(), 1);
+            assert_eq!(problem.failed[0].0, "set extended attributes");
+        }
     }
+    Ok(())
+}
+
+/// A symlink or FIFO that is there already isn't a problem, whatever is restored into the folder again; one in whose place
+/// something else is, is (without `delete` that stays).
+#[rstest]
+#[cfg(unix)]
+fn restore_problems_names_special_files_that_differ(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let source = TestSource::new(tempdir()?);
+    for n in 0..rustic_core::RestoreProblems::LISTED + 5 {
+        symlink("target", source.path().join(format!("link{n}")))?;
+    }
+    nix::unistd::mkfifo(&source.path().join("fifo"), nix::sys::stat::Mode::S_IRWXU)?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let _snapshot = repo.backup(
+        &BackupOptions::default().as_path(PathBuf::from("test")),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest:test", |_| true)?;
+    let restore_dir = tempdir()?;
+    let opts = RestoreOptions::default().no_ownership(true);
+    let restore = || -> Result<rustic_core::RestoreProblems> {
+        let dest = LocalDestination::new(restore_dir.path().to_str().unwrap(), true, false)?;
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+        // (a clone's are the destination's)
+        repo.restore(plan, &opts, ls, &dest.clone())?;
+        Ok(dest.restore_problems())
+    };
+    assert_eq!(restore()?, rustic_core::RestoreProblems::default());
+    assert_eq!(restore()?, rustic_core::RestoreProblems::default());
+
+    let link = restore_dir.path().join("link1");
+    fs::remove_file(&link)?;
+    symlink("elsewhere", &link)?;
+    fs::remove_file(restore_dir.path().join("fifo"))?;
+    fs::write(restore_dir.path().join("fifo"), "a file")?;
+    let mut problems = restore()?;
+    problems.first.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(problems.total, 2, "{problems:?}");
+    assert_eq!(problems.first[0].path, PathBuf::from("fifo"));
+    assert_eq!(problems.first[1].path, PathBuf::from("link1"));
+    assert!(problems.first.iter().all(|p| p.failed[0].0 == "create special file"));
+
+    // (more than are listed: all are counted)
+    for n in 0..rustic_core::RestoreProblems::LISTED + 5 {
+        let link = restore_dir.path().join(format!("link{n}"));
+        fs::remove_file(&link)?;
+        symlink("elsewhere", &link)?;
+    }
+    let problems = restore()?;
+    assert_eq!(problems.total, u64::try_from(rustic_core::RestoreProblems::LISTED)? + 6);
+    assert_eq!(problems.first.len(), rustic_core::RestoreProblems::LISTED);
     Ok(())
 }
 
