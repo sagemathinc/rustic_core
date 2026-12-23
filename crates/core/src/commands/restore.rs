@@ -1224,10 +1224,13 @@ pub(crate) fn set_metadata(
             }
         }
     }
-    check(
-        "set extended attributes",
-        dest.set_extended_attributes(path, &node.meta.extended_attributes),
-    )?;
+    match dest.set_extended_attributes(path, &node.meta.extended_attributes) {
+        // (an unprivileged restore can't set those, whatever is restored: no problem of this entry)
+        Err(err) if !opts.strict && err.is_of_system_xattr() => {
+            warn!("restore {}: {err}", path.display());
+        }
+        result => check("set extended attributes", result)?,
+    }
     check("set permissions", dest.set_permission(path, node))?;
     check("set file times", dest.set_times(path, &node.meta))?;
     if !failed.is_empty() {
@@ -1822,6 +1825,30 @@ mod tests {
         std::fs::write(root.join("f"), b"x").unwrap();
         let dest = LocalDestination::new(root.to_str().unwrap(), false, false).unwrap();
         (tmp, root, dest, RestoreOptions::default().delete(true))
+    }
+
+    /// Attributes of the system that can't be set aren't a problem of the entry, one of the user's is; a strict restore fails for both.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn only_the_users_attributes_are_problems() {
+        let (_tmp, _root, dest, opts) = setup();
+        let node = |name: &str| {
+            let mut meta = crate::backend::node::Metadata::default();
+            meta.extended_attributes = vec![crate::backend::node::ExtendedAttribute {
+                name: name.to_string(),
+                value: Some(vec![b'x'; 70_000]),
+            }];
+            Node::new_node(std::ffi::OsStr::new("f"), NodeType::File, meta)
+        };
+        let opts = opts.no_ownership(true);
+        let path = PathBuf::from("f");
+        for name in ["trusted.x", "security.x"] {
+            set_metadata(&dest, opts, &path, &node(name)).unwrap();
+            assert_eq!(dest.restore_problems().total, 0, "{name}");
+            assert!(set_metadata(&dest, opts.strict(true), &path, &node(name)).is_err(), "{name}");
+        }
+        set_metadata(&dest, opts, &path, &node("nonsense.x")).unwrap();
+        assert_eq!(dest.restore_problems().total, 1);
     }
 
     #[test]

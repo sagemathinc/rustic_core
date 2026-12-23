@@ -110,6 +110,13 @@ pub enum LocalDestinationErrorKind {
         filename: PathBuf,
         source: std::io::Error,
     },
+    /// removing xattr `{name}` from `{filename:?}` with `{source:?}`
+    #[cfg(not(any(windows, target_os = "openbsd")))]
+    RemovingXattrFailed {
+        name: String,
+        filename: PathBuf,
+        source: std::io::Error,
+    },
     /// removing directories failed: `{0:?}`
     DirectoryRemovalFailed(std::io::Error),
     /// removing file failed: `{0:?}`
@@ -145,6 +152,26 @@ pub enum LocalDestinationErrorKind {
 }
 
 pub(crate) type LocalDestinationResult<T> = Result<T, LocalDestinationErrorKind>;
+
+/// Whether this extended attribute is the system's, not the user's: `security.*` (labels, capabilities) and `trusted.*`
+/// can be set by a privileged process only, and a label belongs to the system that the entry is on.
+#[cfg(not(any(windows, target_os = "openbsd")))]
+fn is_system_xattr(name: &str) -> bool {
+    name.starts_with("security.") || name.starts_with("trusted.")
+}
+
+impl LocalDestinationErrorKind {
+    /// Whether all that failed is an extended attribute of the system (see `is_system_xattr`).
+    pub(crate) fn is_of_system_xattr(&self) -> bool {
+        match self {
+            #[cfg(not(any(windows, target_os = "openbsd")))]
+            Self::SettingXattrFailed { name, .. }
+            | Self::GettingXattrFailed { name, .. }
+            | Self::RemovingXattrFailed { name, .. } => is_system_xattr(name),
+            _ => false,
+        }
+    }
+}
 
 /// Whether the special file `node` is at `filename` already: a symlink with the same target, or an entry of the same kind
 /// (and, for a device, the same number).
@@ -675,17 +702,16 @@ impl LocalDestination {
     ///
     /// # Errors
     ///
-    /// * If listing the extended attributes failed.
+    /// * If listing the extended attributes failed (unless there are none to set and the filesystem has none).
     /// * If getting an extended attribute failed.
     /// * If setting an extended attribute failed.
+    /// * If removing a `user.*` attribute that isn't among them failed.
+    ///
+    /// Every attribute is tried. The error is the first one of an attribute that isn't the system's, if there is one.
     ///
     /// # Returns
     ///
     /// Ok if the extended attributes were set.
-    ///
-    /// # Panics
-    ///
-    /// * If the extended attributes could not be set.
     pub(crate) fn set_extended_attributes(
         &self,
         item: impl AsRef<Path>,
@@ -693,43 +719,65 @@ impl LocalDestination {
     ) -> LocalDestinationResult<()> {
         let filename = self.path(item)?;
         let mut done = vec![false; extended_attributes.len()];
-        let mut first_err: Option<LocalDestinationErrorKind> = None;
+        // (the first of the user's attributes, and of the system's)
+        let mut failed: [Option<LocalDestinationErrorKind>; 2] = [None, None];
+        let mut fail = |err: LocalDestinationErrorKind| {
+            let _ = failed[usize::from(err.is_of_system_xattr())].get_or_insert(err);
+        };
 
-        for curr_name in xattr::list(&filename).map_err(|err| {
-            LocalDestinationErrorKind::ListingXattrsFailed {
-                source: err,
-                path: filename.clone(),
+        let names: Vec<_> = match xattr::list(&filename) {
+            Ok(names) => names.collect(),
+            // (a filesystem without extended attributes)
+            Err(err)
+                if extended_attributes.is_empty()
+                    && err.raw_os_error() == Some(Errno::EOPNOTSUPP as i32) =>
+            {
+                Vec::new()
             }
-        })? {
+            Err(err) => {
+                return Err(LocalDestinationErrorKind::ListingXattrsFailed {
+                    source: err,
+                    path: filename,
+                });
+            }
+        };
+        for curr_name in names {
             match extended_attributes.iter().enumerate().find(
                 |(_, ExtendedAttribute { name, .. })| name == curr_name.to_string_lossy().as_ref(),
             ) {
                 Some((index, ExtendedAttribute { name, value })) => {
-                    let curr_value = xattr::get(&filename, name).map_err(|err| {
-                        LocalDestinationErrorKind::GettingXattrFailed {
+                    match xattr::get(&filename, name) {
+                        Ok(curr_value) if value == &curr_value => {}
+                        Ok(_) => {
+                            if let Err(err) = xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new())) {
+                                fail(LocalDestinationErrorKind::SettingXattrFailed {
+                                    name: name.clone(),
+                                    filename: filename.clone(),
+                                    source: err,
+                                });
+                            }
+                        }
+                        Err(err) => fail(LocalDestinationErrorKind::GettingXattrFailed {
                             name: name.clone(),
                             filename: filename.clone(),
                             source: err,
-                        }
-                    })?;
-                    if value != &curr_value {
-                        if let Err(err) = xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new())) {
-                            let _ = first_err.get_or_insert(LocalDestinationErrorKind::SettingXattrFailed {
-                                name: name.clone(),
-                                filename: filename.clone(),
-                                source: err,
-                            });
-                        }
+                        }),
                     }
                     done[index] = true;
                 }
                 None => {
                     if let Err(err) = xattr::remove(&filename, &curr_name) {
-                        warn!(
-                            "error removing xattr {} on {}: {err}",
-                            curr_name.display(),
-                            filename.display()
-                        );
+                        let name = curr_name.to_string_lossy().to_string();
+                        // (the others aren't the user's to remove: a label that the system gives every file, say)
+                        if name.starts_with("user.") {
+                            fail(LocalDestinationErrorKind::RemovingXattrFailed {
+                                name,
+                                filename: filename.clone(),
+                                source: err,
+                            });
+                        } else {
+                            warn!("error removing xattr {name} on {}: {err}", filename.display());
+                        }
                     }
                 }
             }
@@ -738,7 +786,7 @@ impl LocalDestination {
         for (index, ExtendedAttribute { name, value }) in extended_attributes.iter().enumerate() {
             if !done[index] {
                 if let Err(err) = xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new())) {
-                    let _ = first_err.get_or_insert(LocalDestinationErrorKind::SettingXattrFailed {
+                    fail(LocalDestinationErrorKind::SettingXattrFailed {
                         name: name.clone(),
                         filename: filename.clone(),
                         source: err,
@@ -749,7 +797,7 @@ impl LocalDestination {
 
         // (every attribute is tried, the first failure reported after: one that fails (a user attribute on an entry
         //  that refuses it) must not keep the others, an access ACL among them, from being set)
-        first_err.map_or(Ok(()), Err)
+        failed.into_iter().flatten().next().map_or(Ok(()), Err)
     }
 
     /// Set length of `item` (relative to the base path)
@@ -1109,6 +1157,53 @@ impl LocalDestination {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// An attribute that only a privileged process can set is told from one of the user's, which comes first whatever the order.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_failure_of_the_users_attributes_comes_first() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        fs::write(temp.path().join("f"), "f")?;
+        let attr = |name: &str, len| ExtendedAttribute {
+            name: name.to_string(),
+            value: Some(vec![b'x'; len]),
+        };
+        // (not a namespace: refused to anybody; as is a trusted attribute that is too long)
+        let system = attr("trusted.big", 70_000);
+        let err = dest.set_extended_attributes("f", &[system.clone()]).unwrap_err();
+        assert!(err.is_of_system_xattr(), "{err}");
+        let err = dest
+            .set_extended_attributes("f", &[system.clone(), attr("nonsense.a", 1)])
+            .unwrap_err();
+        assert!(!err.is_of_system_xattr() && err.to_string().contains("nonsense.a"), "{err}");
+        // (the others are set all the same)
+        if xattr::set(temp.path().join("f"), "user.old", b"x").is_ok() {
+            let _ = dest.set_extended_attributes("f", &[system, attr("nonsense.a", 1), attr("user.a", 1)]);
+            assert_eq!(xattr::get(temp.path().join("f"), "user.a")?, Some(b"x".to_vec()));
+            assert_eq!(xattr::get(temp.path().join("f"), "user.old")?, None);
+        }
+        Ok(())
+    }
+
+    /// An attribute of the user's that has to go and stays is a failure.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_attribute_that_stays_is_a_failure() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        let f = temp.path().join("f");
+        fs::write(&f, "f")?;
+        // (needs a filesystem with user attributes, and not root, which a mode doesn't stop)
+        if xattr::set(&f, "user.old", b"x").is_err() || nix::unistd::geteuid().is_root() {
+            return Ok(());
+        }
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o400))?;
+        let err = dest.set_extended_attributes("f", &[]).unwrap_err();
+        assert!(!err.is_of_system_xattr() && err.to_string().contains("user.old"), "{err}");
+        Ok(())
+    }
 
     #[test]
     fn hard_link_leaves_a_directory_in_place() -> Result<(), Box<dyn std::error::Error>> {
