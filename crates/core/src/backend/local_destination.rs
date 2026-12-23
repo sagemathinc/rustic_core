@@ -160,6 +160,12 @@ fn is_system_xattr(name: &str) -> bool {
     name.starts_with("security.") || name.starts_with("trusted.")
 }
 
+/// Whether this is the error of a filesystem that has no extended attributes.
+#[cfg(not(any(windows, target_os = "openbsd")))]
+fn is_unsupported(err: &std::io::Error) -> bool {
+    [nix::libc::EOPNOTSUPP, nix::libc::ENOTSUP].iter().any(|code| err.raw_os_error() == Some(*code))
+}
+
 impl LocalDestinationErrorKind {
     /// Whether all that failed is an extended attribute of the system (see `is_system_xattr`).
     pub(crate) fn is_of_system_xattr(&self) -> bool {
@@ -702,7 +708,7 @@ impl LocalDestination {
     ///
     /// # Errors
     ///
-    /// * If listing the extended attributes failed (unless there are none to set and the filesystem has none).
+    /// * If listing the extended attributes failed (other than on a filesystem that has none).
     /// * If getting an extended attribute failed.
     /// * If setting an extended attribute failed.
     /// * If removing a `user.*` attribute that isn't among them failed.
@@ -727,13 +733,8 @@ impl LocalDestination {
 
         let names: Vec<_> = match xattr::list(&filename) {
             Ok(names) => names.collect(),
-            // (a filesystem without extended attributes)
-            Err(err)
-                if extended_attributes.is_empty()
-                    && err.raw_os_error() == Some(Errno::EOPNOTSUPP as i32) =>
-            {
-                Vec::new()
-            }
+            // (a filesystem without extended attributes: nothing to remove, and each that is wanted can't be set)
+            Err(err) if is_unsupported(&err) => Vec::new(),
             Err(err) => {
                 return Err(LocalDestinationErrorKind::ListingXattrsFailed {
                     source: err,
@@ -1184,6 +1185,14 @@ mod tests {
             assert_eq!(xattr::get(temp.path().join("f"), "user.old")?, None);
         }
         Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn only_a_filesystem_without_attributes_is_unsupported() {
+        let err = std::io::Error::from_raw_os_error;
+        assert!(is_unsupported(&err(nix::libc::ENOTSUP)));
+        assert!(!is_unsupported(&err(nix::libc::EIO)) && !is_unsupported(&err(nix::libc::EACCES)));
     }
 
     /// An attribute of the user's that has to go and stays is a failure.
