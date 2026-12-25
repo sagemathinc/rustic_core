@@ -76,6 +76,7 @@ fn a_stray_key_the_password_opens_never_decides_the_master_key() -> Result<()> {
         ConfigOptions, FileType, Id, ReadBackend, Repository, RepositoryBackends, RepositoryOptions, WriteBackend,
     };
     use rustic_testing::backend::in_memory_backend::InMemoryBackend;
+    use sha2::{Digest, Sha256};
 
     let pw = Credentials::password("same-password");
     // (two repositories with the same password: their keys wrap different master keys)
@@ -88,12 +89,21 @@ fn a_stray_key_the_password_opens_never_decides_the_master_key() -> Result<()> {
     let _ = Repository::new(&opts, &RepositoryBackends::new(theirs.clone(), None))?
         .init(&pw, &KeyOptions::default(), &ConfigOptions::default())?;
     let stray = theirs.read_full(FileType::Key, &theirs.list(FileType::Key)?[0])?;
-    // (the stray key listed first, then last: neither order may change which master key opens the repository)
-    for name in ["00", "ff"] {
-        let id: Id = name.repeat(32).parse()?;
-        ours.write_bytes(FileType::Key, &id, false, stray.clone().into())?;
+    let own = ours.list(FileType::Key)?[0];
+    // (the stray key listed first, then last: neither order may change which master key opens the repository. A key file
+    //  is named by its content's hash, so spaces are added, which JSON allows, until that sorts as wanted)
+    for first in [true, false] {
+        let mut stray = stray.to_vec();
+        let id = loop {
+            let id = Id::new(Sha256::digest(&stray).into());
+            if (id < own) == first {
+                break id;
+            }
+            stray.push(b' ');
+        };
+        ours.write_bytes(FileType::Key, &id, false, stray.into())?;
         let repo = Repository::new(&opts, &RepositoryBackends::new(ours.clone(), None))?.open(&pw)?;
-        assert_eq!(*repo.config().id, config_id, "stray key named {name}..");
+        assert_eq!(*repo.config().id, config_id, "stray key listed first: {first}");
         ours.remove(FileType::Key, &id, false)?;
     }
     Ok(())
