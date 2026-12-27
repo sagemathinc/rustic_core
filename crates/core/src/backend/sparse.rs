@@ -33,6 +33,23 @@ impl ZeroRanges {
     }
 }
 
+/// Write `data` at `offset` of a `file` in which nothing was written there yet: a zero range is left as the hole that it is.
+#[cfg(not(windows))]
+pub(super) fn write_fresh(
+    file: &File,
+    offset: u64,
+    data: &[u8],
+    ranges: Option<&ZeroRanges>,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut written = 0;
+    for range in ranges.map_or(&[][..], |ranges| &ranges.0) {
+        file.write_all_at(&data[written..range.start], offset + written as u64)?;
+        written = range.end;
+    }
+    file.write_all_at(&data[written..], offset + written as u64)
+}
+
 pub(super) fn write_sparse(
     file: &mut File,
     offset: u64,

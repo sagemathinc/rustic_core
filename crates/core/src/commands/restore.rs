@@ -216,10 +216,12 @@ pub(crate) fn restore_repository<S: IndexedTree>(
     on_file: Option<&mut OnFileFn<'_>>,
 ) -> RusticResult<()> {
     repo.warm_up_wait(file_infos.to_packs().into_iter())?;
+    let in_place = file_infos.in_place(dest);
     restore_contents(
         repo,
         dest,
         &file_infos.names,
+        &in_place,
         file_infos.file_lengths,
         file_infos.r,
         file_infos.restore_size,
@@ -235,6 +237,7 @@ pub(crate) fn restore_repository<S: IndexedTree>(
     restore_metadata(
         node_streamer,
         &file_infos.hardlink_candidates,
+        &file_infos.groups,
         opts,
         dest,
         on_file.map(|f| (&read, f)),
@@ -420,7 +423,12 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                             trace!("Adding hardlink candidate {}", path.display());
                             _ = entry.insert(path.clone());
                         }
-                        std::collections::btree_map::Entry::Occupied(_) => return Ok(()), // this is a hardlink to an existing candidate, will be processed later while setting metadata
+                        // this is a hardlink to an existing candidate, will be processed later while setting metadata
+                        std::collections::btree_map::Entry::Occupied(entry) => {
+                            let canonical = entry.get();
+                            restore_infos.groups.entry(canonical.clone()).or_insert_with(|| vec![canonical.clone()]).push(path.clone());
+                            return Ok(());
+                        }
                     }
                 }
                 // (beneath a directory this dry plan will create, nothing exists yet: see `created`)
@@ -578,6 +586,10 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
             }
         }
     }
+    let anew = restore_infos.in_place(dest);
+    restore_infos.anew_size = restore_infos.r.iter()
+        .map(|((_, bl), fls)| u64::from(bl.data_length()) * fls.iter().filter(|fl| fl.matches && anew[fl.file_idx].is_none()).count() as u64)
+        .sum();
     restore_infos.stats = stats;
     restore_infos.pending = pending.into_inner();
     restore_infos.seen_dirs = seen_dirs.into_inner();
@@ -1093,6 +1105,7 @@ mod nofollow {
 fn restore_metadata(
     mut node_streamer: impl Iterator<Item = RusticResult<(PathBuf, Node)>>,
     hardlink_candidates: &BTreeMap<HardlinkKey, PathBuf>,
+    groups: &BTreeMap<PathBuf, Vec<PathBuf>>,
     opts: RestoreOptions,
     dest: &LocalDestination,
     mut recording: Option<(&BTreeMap<&PathBuf, Option<FileStat>>, &mut OnFileFn<'_>)>,
@@ -1139,7 +1152,7 @@ fn restore_metadata(
                 let (read, on_file) = recording.as_mut().unwrap();
                 // (a hardlink the restore made, or a file it wrote, is Written; one it read and found equal is
                 //  Verified, and like an untouched one keeps its metadata (and so its ctime) when that already matches)
-                let touch = match (linked, read.get(&path)) {
+                let mut touch = match (linked, read.get(&path)) {
                     (true, _) | (false, Some(None)) => FileTouch::Written,
                     (false, Some(Some(stat))) => FileTouch::Verified(*stat),
                     (false, None) => FileTouch::Untouched,
@@ -1150,11 +1163,17 @@ fn restore_metadata(
                     || !owner_irrelevant
                     || !dest.file_metadata_matches(&path, &node, uid_gid)
                 {
+                    if not_shared(dest, opts, groups, hardlink_candidates, &path, &node)? {
+                        touch = FileTouch::Written;
+                    }
                     set_metadata(dest, opts, &path, &node)?;
                 }
                 on_file(&path, &node, touch);
             }
-            _ => set_metadata(dest, opts, &path, &node)?,
+            _ => {
+                _ = not_shared(dest, opts, groups, hardlink_candidates, &path, &node)?;
+                set_metadata(dest, opts, &path, &node)?;
+            }
         }
     }
 
@@ -1164,6 +1183,35 @@ fn restore_metadata(
     }
 
     Ok(())
+}
+
+/// Before the metadata of the file at `path` is set: whether it had to be made anew for that, since it has another name than those the
+/// snapshot gives it, which would get that metadata too. Not when it has it already.
+#[cfg_attr(windows, allow(clippy::unnecessary_wraps, unused_variables))]
+fn not_shared(
+    dest: &LocalDestination,
+    opts: RestoreOptions,
+    groups: &BTreeMap<PathBuf, Vec<PathBuf>>,
+    hardlink_candidates: &BTreeMap<HardlinkKey, PathBuf>,
+    path: &PathBuf,
+    node: &Node,
+) -> RusticResult<bool> {
+    #[cfg(not(windows))]
+    {
+        let canonical = hardlink_key(node).and_then(|key| hardlink_candidates.get(&key)).unwrap_or(path);
+        // (the group is looked at last: else each of its names would look at all the others)
+        if node.is_file()
+            && dest.names_in_place(path, &[]).is_none()
+            && !((opts.no_ownership || opts.numeric_id) && dest.file_metadata_matches(path, node, !opts.no_ownership))
+            && dest.names_in_place(path, group(groups, canonical)).is_none()
+        {
+            debug!("making a file with other names anew: {}", path.display());
+            dest.make_anew(path, opts.sparse.unwrap_or_default() != SparseRestore::No)
+                .map_err(|err| restore_failed(path, "make a file anew that has other names", err))?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn hardlink_key(node: &Node) -> Option<HardlinkKey> {
@@ -1337,6 +1385,7 @@ fn restore_contents<S: Open>(
     repo: &Repository<S>,
     dest: &LocalDestination,
     filenames: &Filenames,
+    in_place: &[Option<u64>],
     file_lengths: Vec<u64>,
     restore_info: RestoreInfo,
     restore_size: u64,
@@ -1345,20 +1394,29 @@ fn restore_contents<S: Open>(
     let be = repo.dbe();
 
     // first create needed empty files, as they are not created later.
-    for (i, size) in file_lengths.iter().enumerate() {
-        if *size == 0 {
-            let path = &filenames[i];
-            dest.set_length(path, *size).map_err(|err| {
-                RusticError::with_source(
-                    ErrorKind::InputOutput,
-                    "Failed to set the length of the file `{path}`. Please check the path and try again.",
-                    err,
-                )
-                .attach_context("path", path.display().to_string())
-            })?;
+    for (i, _) in file_lengths.iter().enumerate().filter(|(_, size)| **size == 0) {
+        let path = &filenames[i];
+        match in_place[i] {
+            Some(names) => dest.set_length(path, 0, names),
+            #[cfg(not(windows))]
+            None => dest.begin_anew(path, 0).and_then(crate::backend::local_destination::Anew::put_in_place),
+            #[cfg(windows)]
+            None => unreachable!("every file is written in place"),
         }
+        .map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to set the length of the file `{path}`. Please check the path and try again.",
+                err,
+            )
+            .attach_context("path", path.display().to_string())
+        })?;
     }
 
+    #[cfg(not(windows))]
+    let anew = parts_anew(&restore_info, in_place);
+    #[cfg(not(windows))]
+    let lengths = file_lengths.clone();
     let sizes = &Mutex::new(file_lengths);
 
     let p = repo.progress_bytes("restoring file contents...");
@@ -1369,7 +1427,8 @@ fn restore_contents<S: Open>(
         // (a blob every location of which already holds it needs no read at all: the planner verified those bytes.
         //  Without this filter its entry still became a read of the existing file, with nowhere to write it, so a
         //  verified file was read twice, once to verify and once here (sagebrush-agent#886))
-        .filter(|(_, fls)| fls.iter().any(|fl| !fl.matches))
+        // (nor one that only files need which are made anew: they come after the others)
+        .filter(|(_, fls)| fls.iter().any(|fl| !fl.matches && in_place[fl.file_idx].is_some()))
         .map(|((pack_id, bl), fls)| {
             let from_file = fls
                 .iter()
@@ -1378,7 +1437,7 @@ fn restore_contents<S: Open>(
 
             let name_dests = fls
                 .iter()
-                .filter(|fl| !fl.matches)
+                .filter(|fl| !fl.matches && in_place[fl.file_idx].is_some())
                 .map(|fl| (fl.file_idx, fl.file_start))
                 .collect();
 
@@ -1460,11 +1519,12 @@ fn restore_contents<S: Open>(
                             .then(|| crate::backend::sparse::ZeroRanges::new(&data));
                         for (file_idx, start) in name_dests {
                             let path = &filenames[file_idx];
+                            let names = in_place[file_idx].unwrap_or(1);
                             // Allocate file if it is not yet allocated
                             let mut sizes_guard = sizes.lock().unwrap();
                             let filesize = sizes_guard[file_idx];
                             if filesize > 0 {
-                                dest.set_length(path, filesize).map_err(|err| {
+                                dest.set_length(path, filesize, names).map_err(|err| {
                                     RusticError::with_source(
                                         ErrorKind::InputOutput,
                                         "Failed to set restore file length for `{path}`.",
@@ -1476,7 +1536,7 @@ fn restore_contents<S: Open>(
                             }
                             drop(sizes_guard);
                             match sparse {
-                                SparseRestore::No => dest.write_at(path, start, &data),
+                                SparseRestore::No => dest.write_at(path, start, &data, names),
                                 SparseRestore::ByContent | SparseRestore::ByContentRequired => dest
                                     .write_sparse_at(
                                         path,
@@ -1484,6 +1544,7 @@ fn restore_contents<S: Open>(
                                         &data,
                                         sparse == SparseRestore::ByContentRequired,
                                         zero_ranges.as_ref().expect("sparse ranges were computed"),
+                                        names,
                                     ),
                             }
                             .map_err(|err| {
@@ -1504,9 +1565,78 @@ fn restore_contents<S: Open>(
         )
     })?;
 
+    #[cfg(not(windows))]
+    pool.install(|| {
+        // (those of a few parts several at a time, and then the others, each with its own parts at the same time: so there are never more
+        //  begun than there are threads)
+        let one = |file_idx: usize, parts: &[Part], together: bool| -> RusticResult<()> {
+            let path = &filenames[file_idx];
+            let failed = |err| {
+                RusticError::with_source(ErrorKind::InputOutput, "Failed to make the file `{path}` anew, which has other names.", err)
+                    .attach_context("path", path.display().to_string())
+            };
+            let new = dest.begin_anew(path, lengths[file_idx]).map_err(failed)?;
+            let write = |part: &Part| -> RusticResult<()> {
+                let data = match &part.from {
+                    PartFrom::File(file_idx, start) => dest.read_at(&filenames[*file_idx], *start, part.length).map_err(failed)?,
+                    PartFrom::Pack(pack, bl) => {
+                        let data = be.read_partial(FileType::Pack, pack, false, bl.offset, bl.length)?;
+                        be.read_encrypted_from_partial(&data, bl.uncompressed_length)?
+                    }
+                };
+                new.write(part.start, &data, sparse != SparseRestore::No).map_err(failed)?;
+                if !part.there {
+                    p.inc(part.length);
+                }
+                Ok(())
+            };
+            if together { parts.par_iter().try_for_each(write)?; } else { parts.iter().try_for_each(write)?; }
+            new.put_in_place().map_err(failed)
+        };
+        let (large, small): (Vec<_>, Vec<_>) = anew.iter().partition(|(_, parts)| parts.len() > 4);
+        small.into_par_iter().try_for_each(|(file_idx, parts)| one(*file_idx, parts, false))?;
+        large.into_iter().try_for_each(|(file_idx, parts)| one(*file_idx, parts, true))
+    })?;
+
     p.finish();
 
     Ok(())
+}
+
+/// A part of a file that is made anew.
+#[cfg(not(windows))]
+struct Part {
+    start: u64,
+    length: u64,
+    from: PartFrom,
+    /// The old file has it.
+    there: bool,
+}
+
+#[cfg(not(windows))]
+enum PartFrom {
+    /// This file has it, from there on: the old one itself, or another that was restored just before.
+    File(usize, u64),
+    Pack(PackId, BlobLocation),
+}
+
+/// The parts of each file that is made anew, and where each comes from once the others are written.
+#[cfg(not(windows))]
+fn parts_anew(restore_info: &RestoreInfo, in_place: &[Option<u64>]) -> BTreeMap<usize, Vec<Part>> {
+    let mut anew = BTreeMap::<usize, Vec<Part>>::new();
+    for ((pack, bl), fls) in restore_info {
+        for fl in fls.iter().filter(|fl| in_place[fl.file_idx].is_none()) {
+            // (a name always has what matched: its old file isn't written into, and the new one has it at the same place)
+            let from = if fl.matches { Some(fl) } else { fls.iter().find(|other| other.matches || in_place[other.file_idx].is_some()) };
+            anew.entry(fl.file_idx).or_default().push(Part {
+                start: fl.file_start,
+                length: bl.data_length().into(),
+                from: from.map_or(PartFrom::Pack(*pack, *bl), |from| PartFrom::File(from.file_idx, from.file_start)),
+                there: fl.matches,
+            });
+        }
+    }
+    anew
 }
 
 /// Information about what will be restored.
@@ -1529,8 +1659,13 @@ pub struct RestorePlan {
     r: RestoreInfo,
     /// candidates for hardlinks
     hardlink_candidates: BTreeMap<HardlinkKey, PathBuf>,
+    /// For the first name of each file that the snapshot links to others, its canonical one: all of its names that are restored here
+    groups: BTreeMap<PathBuf, Vec<PathBuf>>,
     /// The total restore size
     pub restore_size: u64,
+    /// What restoring needs in room beyond `restore_size`: a file to write that has other names than those the snapshot gives it is
+    /// made anew, so what is there already of its content takes room a second time. (Not files of which only the metadata changes.)
+    pub anew_size: u64,
     /// The total size of matched content, i.e. content with needs no restore.
     pub matched_size: u64,
     /// Statistics about the restore.
@@ -1565,7 +1700,21 @@ enum AddFileResult {
     Modify,
 }
 
+/// The names that the snapshot gives the file at `path`, of those that are restored here.
+fn group<'a>(groups: &'a BTreeMap<PathBuf, Vec<PathBuf>>, path: &'a PathBuf) -> &'a [PathBuf] {
+    groups.get(path).map_or_else(|| std::slice::from_ref(path), Vec::as_slice)
+}
+
 impl RestorePlan {
+    /// Per file to restore: how many names it may have while it is written in place, or `None` when it has to be made anew
+    /// ([`LocalDestination::names_in_place`]). For all of them before any is written: making one anew takes a name from the old file.
+    fn in_place(&self, dest: &LocalDestination) -> Vec<Option<u64>> {
+        let verified = self.verified.iter().map(Option::is_some);
+        self.names.iter().zip(verified)
+            .map(|(path, verified)| if verified { Some(1) } else { dest.names_in_place(path, group(&self.groups, path)) })
+            .collect()
+    }
+
     /// Add the file to [`FileLocation`] using `index` to get blob information.
     ///
     /// # Type Parameters

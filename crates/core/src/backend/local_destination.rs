@@ -142,6 +142,10 @@ pub enum LocalDestinationErrorKind {
         filename: PathBuf,
         source: std::io::Error,
     },
+    /// `{0:?}` got another name while it was restored: nothing more is written into it, since that name would get it too
+    AnotherName(PathBuf),
+    /// `{0:?}` was changed while it was copied, to be put in its own place
+    ChangedMeanwhile(PathBuf),
     /// failed to create hardlink from `{source_path:?}` to `{filename:?}` with `{source:?}`
     HardLinkingFailed {
         source_path: PathBuf,
@@ -908,12 +912,14 @@ impl LocalDestination {
     ///
     /// # Notes
     ///
-    /// Existing bytes within the new length are preserved for matching-chunk reuse.
+    /// Existing bytes within the new length are preserved for matching-chunk reuse. A file with more than `names` names isn't touched
+    /// ([`Self::names_in_place`]); the same goes for the writes.
     /// If it doesn't exist, create a new (empty) one with given length.
     pub(crate) fn set_length(
         &self,
         item: impl AsRef<Path>,
         size: u64,
+        names: u64,
     ) -> LocalDestinationResult<()> {
         let filename = self.path(item)?;
         let dir = filename
@@ -921,15 +927,15 @@ impl LocalDestination {
             .ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?;
         fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
 
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(filename)
-            .map_err(LocalDestinationErrorKind::OpeningFileFailed)?
-            .set_len(size)
-            .map_err(LocalDestinationErrorKind::SettingFileLengthFailed)?;
-        Ok(())
+            .open(&filename)
+            .map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
+        no_other_name(&file, filename, names)?;
+        file.set_len(size)
+            .map_err(LocalDestinationErrorKind::SettingFileLengthFailed)
     }
 
     #[cfg(windows)]
@@ -988,8 +994,9 @@ impl LocalDestination {
             return Ok(());
         }
         // (made beside it first, at a name that nothing has: without room for that, the one that is there stays)
-        for n in 0..16 {
-            let beside = filename.with_file_name(format!(".rustic-{}-{n}", std::process::id()));
+        let dir = filename.parent().ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?;
+        for _ in 0..64 {
+            let beside = dir.join(format!(".rustic-{}-{}", std::process::id(), rand::random::<u32>()));
             if fs::symlink_metadata(&beside).is_ok() {
                 continue;
             }
@@ -1171,14 +1178,16 @@ impl LocalDestination {
         item: impl AsRef<Path>,
         offset: u64,
         data: &[u8],
+        names: u64,
     ) -> LocalDestinationResult<()> {
         let filename = self.path(item)?;
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(filename)
+            .open(&filename)
             .map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
+        no_other_name(&file, filename, names)?;
         _ = file
             .seek(SeekFrom::Start(offset))
             .map_err(LocalDestinationErrorKind::CouldNotSeekToPositionInFile)?;
@@ -1196,13 +1205,122 @@ impl LocalDestination {
         data: &[u8],
         required: bool,
         ranges: &super::sparse::ZeroRanges,
+        names: u64,
     ) -> LocalDestinationResult<()> {
+        let filename = self.path(item)?;
         let mut file = OpenOptions::new()
             .write(true)
-            .open(self.path(item)?)
+            .open(&filename)
             .map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
+        no_other_name(&file, filename, names)?;
         super::sparse::write_sparse(&mut file, offset, data, required, ranges)
             .map_err(LocalDestinationErrorKind::CouldNotWriteToBuffer)
+    }
+
+    /// How many names the ordinary file at `item` may have for it to be changed in place: the one, or all that it has when they are just
+    /// those that the snapshot gives one file, its `group`. `None` when it has another one, here or outside of the destination. Whoever
+    /// uses that name would get the change too, so the file has to be made anew ([`Self::begin_anew`], [`Self::make_anew`]).
+    #[cfg(not(windows))]
+    pub(crate) fn names_in_place(&self, item: impl AsRef<Path>, group: &[PathBuf]) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(there) = self.path(item).map(fs::symlink_metadata) else { return Some(1) };
+        let Some(there) = there.ok().filter(|there| there.is_file() && there.nlink() > 1) else { return Some(1) };
+        // (each name once, by its real directory: a directory can be mounted at two places of the destination. And a file that is
+        //  mounted by itself isn't a name)
+        let names: std::collections::BTreeSet<_> = group
+            .iter()
+            .filter_map(|name| {
+                let path = self.path(name).ok()?;
+                let same = fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == (there.dev(), there.ino()));
+                let dir = fs::metadata(path.parent()?).ok().filter(|_| same && !is_mounted(&path))?;
+                Some((dir.dev(), dir.ino(), path.file_name()?.to_owned()))
+            })
+            .collect();
+        (names.len() as u64 == there.nlink()).then_some(there.nlink())
+    }
+
+    #[cfg(windows)]
+    /// How many names a file has isn't asked on Windows.
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    pub(crate) fn names_in_place(&self, _item: impl AsRef<Path>, _group: &[PathBuf]) -> Option<u64> {
+        Some(1)
+    }
+
+    /// Begin a new file of `size` zeros that is to take the place of the ordinary file at `item`, whose other names keep the old one.
+    #[cfg(not(windows))]
+    pub(crate) fn begin_anew(&self, item: impl AsRef<Path>, size: u64) -> LocalDestinationResult<Anew> {
+        let to = self.path(item)?;
+        let dir = to.parent().ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(to.clone()))?;
+        let unnamed = unnamed(dir);
+        Self::begin(unnamed, to, size)
+    }
+
+    /// [`Self::begin_anew`] with this file, or else one that has a name.
+    #[cfg(not(windows))]
+    fn begin(unnamed: Option<File>, to: PathBuf, size: u64) -> LocalDestinationResult<Anew> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = to.parent().ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(to.clone()))?;
+        // (a name that nothing has. A symlink isn't followed)
+        let (file, named) = match unnamed {
+            Some(file) => (file, None),
+            None => beside(dir, |at| OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(at))
+                .map(|(file, at)| (file, Some(at)))
+                .map_err(LocalDestinationErrorKind::OpeningFileFailed)?,
+        };
+        let new = Anew { file, named, to };
+        new.file.set_len(size).map_err(LocalDestinationErrorKind::SettingFileLengthFailed)?;
+        Ok(new)
+    }
+
+    /// Put a copy in the place of the ordinary file at `item`, readable for its owner alone, so that its metadata can be changed and its
+    /// other names keep the old one. With `holes`, what is all zeros takes no room in it.
+    #[cfg(not(windows))]
+    pub(crate) fn make_anew(&self, item: impl AsRef<Path>, holes: bool) -> LocalDestinationResult<()> {
+        self.copy_anew(item, holes, || ())
+    }
+
+    /// [`Self::make_anew`], with `copied` called once the copy is made.
+    #[cfg(not(windows))]
+    fn copy_anew(&self, item: impl AsRef<Path>, holes: bool, copied: impl FnOnce()) -> LocalDestinationResult<()> {
+        use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+        let path = self.path(&item)?;
+        let old = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
+        let was = old.metadata().map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
+        if !was.is_file() {
+            return Err(LocalDestinationErrorKind::ChangedMeanwhile(path));
+        }
+        let new = self.begin_anew(item, was.len())?;
+        let (mut at, mut data) = (0, vec![0; 1 << 20]);
+        while at < was.len() {
+            // (over a hole at once)
+            #[cfg(target_os = "linux")]
+            if holes {
+                match rustix::fs::seek(&old, rustix::fs::SeekFrom::Data(at)) {
+                    Ok(next) => at = next.min(was.len()),
+                    Err(rustix::io::Errno::NXIO) => break,
+                    Err(_) => {}
+                }
+            }
+            let many = usize::try_from(was.len() - at).unwrap_or(usize::MAX).min(data.len());
+            let many = old.read_at(&mut data[..many], at).map_err(LocalDestinationErrorKind::ReadingExactLengthOfFileFailed)?;
+            if many == 0 {
+                break;
+            }
+            new.write(at, &data[..many], holes)?;
+            at += many as u64;
+        }
+        copied();
+        // (its change time isn't asked: another name of it may have been put aside just before, which changes that)
+        let is = fs::symlink_metadata(&path).map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
+        let id = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        if id(&is) != id(&was) {
+            return Err(LocalDestinationErrorKind::ChangedMeanwhile(path));
+        }
+        new.put_in_place()
     }
 
     /// Create a hardlink `item` pointing to `source_item`, both relative to the base path.
@@ -1232,40 +1350,161 @@ impl LocalDestination {
         fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
         // Publish the replacement atomically; removing the destination first
         // would lose it if link creation failed (e.g. quota or permission error).
-        let link_result = (|| -> std::io::Result<()> {
-            match fs::hard_link(&source_path, &filename) {
-                Ok(()) => return Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
-                Err(err) => return Err(err),
-            }
-            for _ in 0..16 {
-                let temporary =
-                    dir.join(format!(".rustic-hardlink-{:016x}", rand::random::<u64>()));
-                match fs::hard_link(&source_path, &temporary) {
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    result => result?,
+        let link_result = match fs::hard_link(&source_path, &filename) {
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // (nothing to do for a file that is linked already, so that it doesn't get a third name for a moment)
+                if same_file(&source_path, &filename) {
+                    return Ok(());
                 }
-                let result = fs::rename(&temporary, &filename);
-                // rename may be a no-op when both paths already refer to the same inode.
-                let cleanup = fs::remove_file(&temporary);
-                result?;
-                match cleanup {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-                    result => result?,
-                }
-                return Ok(());
+                beside(dir, |at| fs::hard_link(&source_path, at)).and_then(|((), at)| {
+                    let result = fs::rename(&at, &filename);
+                    // rename may be a no-op when both paths already refer to the same inode.
+                    let cleanup = fs::remove_file(&at);
+                    result?;
+                    match cleanup {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        result => result,
+                    }
+                })
             }
-            Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "could not create a temporary hardlink",
-            ))
-        })();
+            result => result,
+        };
         link_result.map_err(|err| LocalDestinationErrorKind::HardLinkingFailed {
             source_path,
             filename,
             source: err,
         })?;
         Ok(())
+    }
+}
+
+/// Whether nobody gave the open `file` at `path` more than `names` names meanwhile.
+fn no_other_name(file: &File, path: PathBuf, names: u64) -> LocalDestinationResult<()> {
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata().map_err(LocalDestinationErrorKind::OpeningFileFailed)?.nlink() > names {
+            return Err(LocalDestinationErrorKind::AnotherName(path));
+        }
+    }
+    #[cfg(windows)]
+    let _ = (file, path, names);
+    Ok(())
+}
+
+/// Whether something is mounted at `path` itself.
+#[cfg(not(windows))]
+fn is_mounted(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, CWD, StatxAttributes, StatxFlags, statx};
+        statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::empty())
+            .is_ok_and(|st| st.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// A new file in `dir`, readable for its owner alone, that has no name while it is written, so that a process which is killed leaves
+/// nothing. `None` where there are no such files, or where they can't get a name: that is done by /proc.
+#[cfg(not(windows))]
+fn unnamed(dir: &Path) -> Option<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        open(dir, OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))
+            .ok()
+            .map(File::from)
+            .filter(|file| fs::symlink_metadata(by_descriptor(file)).is_ok())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn by_descriptor(file: &File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    format!("/proc/self/fd/{}", file.as_raw_fd()).into()
+}
+
+/// Whether the entries at both paths are one file.
+fn same_file(one: &Path, other: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |path| fs::symlink_metadata(path).map(|m| (m.dev(), m.ino())).ok();
+        id(one).is_some() && id(one) == id(other)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (one, other);
+        false
+    }
+}
+
+/// `make` something at a name in `dir` that nothing has.
+fn beside<T>(dir: &Path, make: impl Fn(&Path) -> std::io::Result<T>) -> std::io::Result<(T, PathBuf)> {
+    for _ in 0..64 {
+        let at = dir.join(format!(".rustic-{}-{}", std::process::id(), rand::random::<u32>()));
+        match make(&at) {
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            result => return result.map(|it| (it, at)),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+/// A file that takes the place of another once it is whole ([`LocalDestination::begin_anew`]). Dropped before that, it is gone, and the
+/// old one is as it was.
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub(crate) struct Anew {
+    file: File,
+    /// The name it has beside the old one, if any.
+    named: Option<PathBuf>,
+    to: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl Anew {
+    /// Write `data` at `offset`, where nothing was written yet. With `holes`, what is all zeros takes no room.
+    pub(crate) fn write(&self, offset: u64, data: &[u8], holes: bool) -> LocalDestinationResult<()> {
+        let ranges = holes.then(|| super::sparse::ZeroRanges::new(data));
+        super::sparse::write_fresh(&self.file, offset, data, ranges.as_ref()).map_err(LocalDestinationErrorKind::CouldNotWriteToBuffer)
+    }
+
+    /// Put it, whole, in the old one's place.
+    pub(crate) fn put_in_place(mut self) -> LocalDestinationResult<()> {
+        // (on the disk before it has a name: else a power failure could leave the name without the content)
+        self.file.sync_data().map_err(LocalDestinationErrorKind::CouldNotWriteToBuffer)?;
+        #[cfg(target_os = "linux")]
+        if self.named.is_none() {
+            use rustix::fs::{AtFlags, CWD, linkat};
+            let dir = self.to.parent().ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(self.to.clone()))?;
+            let ((), at) = beside(dir, |at| Ok(linkat(CWD, by_descriptor(&self.file), CWD, at, AtFlags::SYMLINK_FOLLOW)?))
+                .map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
+            self.named = Some(at);
+        }
+        if let Some(at) = &self.named {
+            fs::rename(at, &self.to).map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
+        }
+        self.named = None;
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Anew {
+    fn drop(&mut self) {
+        if let Some(at) = &self.named {
+            let _ = fs::remove_file(at);
+        }
     }
 }
 
@@ -1346,10 +1585,122 @@ mod tests {
         let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
 
         assert!(dest.create_dir("../escaped_dir").is_err());
-        assert!(dest.write_at("../escaped_file", 0, b"data").is_err());
+        assert!(dest.write_at("../escaped_file", 0, b"data", 1).is_err());
         assert!(dest.read_at("../escaped_file", 0, 4).is_err());
         assert!(dest.get_matching_file("../escaped_file", 4).is_none());
 
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_file_is_changed_in_place_only_when_the_snapshot_gives_it_all_of_its_names() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let at = |name: &str| temp.path().join(name);
+        fs::create_dir_all(at("to/sub"))?;
+        let dest = LocalDestination::new(at("to").to_str().unwrap(), true, false)?;
+        fs::write(at("to/a"), "one")?;
+        symlink("a", at("to/link"))?;
+        symlink("sub", at("to/same"))?;
+        let ask = |item: &str, group: &[&str]| dest.names_in_place(item, &group.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(ask("a", &["a"]), Some(1));
+        for other in ["missing", "sub", "link"] {
+            assert_eq!(ask(other, &[other]), Some(1), "{other}");
+        }
+        fs::hard_link(at("to/a"), at("to/b"))?;
+        fs::hard_link(at("to/a"), at("to/sub/c"))?;
+        assert_eq!(ask("a", &["a", "b", "sub/c"]), Some(3));
+        // (one that is another file, or not there, doesn't count; and one by two paths counts once)
+        fs::write(at("to/d"), "one")?;
+        assert_eq!(ask("a", &["a", "b", "sub/c", "d", "missing"]), Some(3));
+        for group in [&["a"][..], &["a", "b"], &["a", "b", "d"], &["a", "sub/c", "same/c"]] {
+            assert_eq!(ask("a", group), None, "{group:?}");
+        }
+        fs::hard_link(at("to/a"), at("outside"))?;
+        assert_eq!(ask("a", &["a", "b", "sub/c"]), None);
+        assert_eq!(ask("sub/c", &["a", "b", "sub/c", "same/c"]), None);
+        // (and one that got a name since it was asked isn't written)
+        assert!(matches!(dest.set_length("a", 1, 3), Err(LocalDestinationErrorKind::AnotherName(path)) if path == at("to/a")));
+        assert!(matches!(dest.write_at("a", 0, b"two", 3), Err(LocalDestinationErrorKind::AnotherName(_))));
+        let ranges = crate::backend::sparse::ZeroRanges::new(b"two");
+        assert!(matches!(dest.write_sparse_at("a", 0, b"two", false, &ranges, 3), Err(LocalDestinationErrorKind::AnotherName(_))));
+        assert_eq!(fs::read(at("outside"))?, b"one");
+        dest.write_at("a", 0, b"two", 4)?;
+        assert_eq!(fs::read(at("outside"))?, b"two");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_file_that_is_made_anew_leaves_the_other_name_alone() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempdir()?;
+        let at = |name: &str| temp.path().join(name);
+        let dest = LocalDestination::new(at("to").to_str().unwrap(), true, false)?;
+        // (with a file that has no name while it is written, where there are some, and with one that has)
+        for with in [unnamed(&at("to")), None] {
+            let hidden = with.is_some();
+            fs::write(at("to/a"), "one")?;
+            fs::set_permissions(at("to/a"), fs::Permissions::from_mode(0o644))?;
+            let _ = fs::remove_file(at("other"));
+            fs::hard_link(at("to/a"), at("other"))?;
+            let begin = |file| LocalDestination::begin(file, at("to/a"), 6);
+            let beside = || fs::read_dir(at("to")).unwrap().count() - 1;
+            // (dropped before it is whole: nothing is left)
+            let new = begin(if hidden { unnamed(&at("to")) } else { None })?;
+            new.write(0, b"two", false)?;
+            assert_eq!(beside(), usize::from(!hidden));
+            drop(new);
+            assert_eq!((beside(), fs::read(at("to/a"))?), (0, b"one".to_vec()));
+            let new = begin(with)?;
+            new.write(4, b"\0x", true)?;
+            new.write(0, b"two", true)?;
+            new.put_in_place()?;
+            assert_eq!((beside(), fs::read(at("to/a"))?, fs::read(at("other"))?), (0, b"two\0\0x".to_vec(), b"one".to_vec()));
+            assert_eq!((fs::metadata(at("to/a"))?.mode() & 0o7777, fs::metadata(at("other"))?.mode() & 0o7777), (0o600, 0o644));
+        }
+        // (a copy, holes too)
+        let mut data = vec![0; 5_000_000];
+        data[2_500_000] = 1;
+        fs::write(at("to/a"), &data)?;
+        fs::hard_link(at("to/a"), at("again"))?;
+        for (holes, most) in [(false, u64::MAX), (true, 2_000)] {
+            dest.make_anew("a", holes)?;
+            assert_eq!(fs::read(at("to/a"))?, data);
+            let now = fs::metadata(at("to/a"))?;
+            assert!(now.nlink() == 1 && now.blocks() <= most, "{now:?}");
+        }
+        assert_eq!(fs::metadata(at("again"))?.nlink(), 1);
+        // (one that is changed, or replaced, while it is copied isn't lost. One that gets another name is the same)
+        let change = |how: &dyn Fn()| dest.copy_anew("a", true, how);
+        let longer = || fs::write(at("to/a"), "longer").unwrap();
+        let another = || {
+            fs::write(at("to/new"), "new").unwrap();
+            fs::rename(at("to/new"), at("to/a")).unwrap();
+        };
+        let time = || filetime::set_file_mtime(at("to/a"), filetime::FileTime::from_unix_time(1, 2)).unwrap();
+        for (how, now) in [(&longer as &dyn Fn(), "longer"), (&another, "new"), (&time, "new")] {
+            assert!(matches!(change(how), Err(LocalDestinationErrorKind::ChangedMeanwhile(path)) if path == at("to/a")));
+            assert_eq!((fs::read_to_string(at("to/a"))?, fs::read_dir(at("to"))?.count()), (now.to_owned(), 1));
+        }
+        change(&|| fs::hard_link(at("to/a"), at("third")).unwrap())?;
+        assert_eq!((fs::read(at("to/a"))?, fs::metadata(at("third"))?.nlink()), (b"new".to_vec(), 1));
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_file_that_is_linked_already_is_left_as_it_is() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), true, false)?;
+        fs::write(temp.path().join("a"), "one")?;
+        dest.hard_link("a", "b")?;
+        let was = fs::metadata(temp.path().join("a"))?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        dest.hard_link("a", "b")?;
+        let is = fs::metadata(temp.path().join("a"))?;
+        assert_eq!((is.nlink(), is.ctime_nsec()), (2, was.ctime_nsec()));
         Ok(())
     }
 
