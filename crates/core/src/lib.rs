@@ -134,6 +134,8 @@ pub const REUSE_EXTENTS_SUPPORTED: bool = rustic_extents::SUPPORTED;
 
 // rustic_core Public API
 pub use crate::archiver::parent::RestoredFn;
+#[cfg(not(any(windows, target_os = "openbsd")))]
+pub use crate::backend::local_destination::has_room;
 pub use crate::{
     backend::{
         ALL_FILE_TYPES, BytesList, FileType, ReadBackend, ReadSource, ReadSourceEntry,
@@ -141,7 +143,7 @@ pub use crate::{
         childstdout::ChildStdoutSource,
         decrypt::{compression_level_range, max_compression_level},
         ignore::{LocalSource, LocalSourceFilterOptions, LocalSourceSaveOptions},
-        local_destination::LocalDestination,
+        local_destination::{LocalDestination, NotSet},
         node::{
             last_modified_node,
             modification::{

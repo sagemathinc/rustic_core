@@ -102,6 +102,13 @@ pub enum LocalDestinationErrorKind {
         filename: PathBuf,
         source: std::io::Error,
     },
+    /// the extended attribute `{name}` of `{filename:?}` ({size} bytes) is too large for the filesystem there, which has room otherwise
+    #[cfg(not(any(windows, target_os = "openbsd")))]
+    XattrTooLarge {
+        name: String,
+        filename: PathBuf,
+        size: usize,
+    },
     /// getting xattr `{name}` on `{filename:?}` with `{source:?}`
     #[cfg(not(any(windows, target_os = "openbsd")))]
     GettingXattrFailed {
@@ -143,7 +150,176 @@ pub enum LocalDestinationErrorKind {
     },
 }
 
+impl LocalDestinationErrorKind {
+    /// What the operating system said, if it was it that refused.
+    fn system_error(&self) -> Option<(std::io::ErrorKind, Option<i32>)> {
+        let err = match self {
+            Self::DirectoryCreationFailed(err)
+            | Self::DirectoryRemovalFailed(err)
+            | Self::FileRemovalFailed(err)
+            | Self::SettingTimeMetadataFailed(err)
+            | Self::OpeningFileFailed(err)
+            | Self::SettingFileLengthFailed(err)
+            | Self::CouldNotSeekToPositionInFile(err)
+            | Self::CouldNotWriteToBuffer(err)
+            | Self::ReadingExactLengthOfFileFailed(err)
+            | Self::HardLinkingFailed { source: err, .. } => err,
+            #[cfg(not(windows))]
+            Self::SettingFilePermissionsFailed(err) | Self::SymlinkingFailed { source: err, .. } => err,
+            #[cfg(not(any(windows, target_os = "openbsd")))]
+            Self::ListingXattrsFailed { source: err, .. }
+            | Self::SettingXattrFailed { source: err, .. }
+            | Self::GettingXattrFailed { source: err, .. } => err,
+            #[cfg(not(windows))]
+            Self::FromErrnoError(errno) => {
+                return Some((std::io::Error::from(*errno).kind(), Some(*errno as i32)));
+            }
+            _ => return None,
+        };
+        Some((err.kind(), err.raw_os_error()))
+    }
+
+    /// Whether the disk itself refused: no room, or none within a quota, an input/output error, or a filesystem that is
+    /// read-only (by now). Whatever it was for, the restore isn't complete, and what comes after it won't be either.
+    pub(crate) fn is_the_disks(&self) -> bool {
+        use std::io::ErrorKind::{QuotaExceeded, ReadOnlyFilesystem, StorageFull};
+        self.system_error().is_some_and(|(kind, code)| {
+            #[cfg(not(windows))]
+            let failing = code == Some(Errno::EIO as i32);
+            #[cfg(windows)]
+            // (ERROR_CRC, ERROR_IO_DEVICE)
+            let failing = matches!(code, Some(23 | 1117));
+            failing || matches!(kind, StorageFull | QuotaExceeded | ReadOnlyFilesystem)
+        })
+    }
+
+    /// The extended attribute that is too large for its filesystem, if that is what this is about.
+    pub(crate) fn too_large_attribute(&self) -> Option<&str> {
+        match self {
+            #[cfg(not(any(windows, target_os = "openbsd")))]
+            Self::XattrTooLarge { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// How bad it is, when only one failure is told: the disk's, then an attribute that has no place, then any other.
+    #[cfg(not(any(windows, target_os = "openbsd")))]
+    fn weight(&self) -> u8 {
+        if self.is_the_disks() { 2 } else { u8::from(self.too_large_attribute().is_some()) }
+    }
+
+    /// Whether the system says that this process may not do that: of a device, which mostly only the superuser may make, and that one not
+    /// everywhere either (in a container, say).
+    #[cfg(not(windows))]
+    pub(crate) fn is_not_permitted(&self) -> bool {
+        self.system_error().is_some_and(|(_, code)| code == Some(Errno::EPERM as i32))
+    }
+}
+
 pub(crate) type LocalDestinationResult<T> = Result<T, LocalDestinationErrorKind>;
+
+/// Whether `there`, the entry at `path`, is `node`'s symlink, device, named pipe or socket already, and has no other name.
+#[cfg(not(windows))]
+pub(crate) fn same_special(path: &Path, there: &fs::Metadata, node: &Node) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    there.nlink() == 1
+        && same_kind(there.file_type(), node)
+        && match &node.node_type {
+            NodeType::Symlink { .. } => fs::read_link(path).is_ok_and(|to| to == node.node_type.to_link()),
+            NodeType::Dev { device } | NodeType::Chardev { device } => there.rdev() == *device,
+            _ => true,
+        }
+}
+/// (Windows: they aren't restored.)
+#[cfg(windows)]
+pub(crate) fn same_special(_path: &Path, _there: &fs::Metadata, _node: &Node) -> bool {
+    false
+}
+
+/// Whether `node` is a symlink, a device, a named pipe or a socket, and `there` is one of the same kind.
+#[cfg(not(windows))]
+fn same_kind(there: fs::FileType, node: &Node) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    match node.node_type {
+        NodeType::Symlink { .. } => there.is_symlink(),
+        NodeType::Dev { .. } => there.is_block_device(),
+        NodeType::Chardev { .. } => there.is_char_device(),
+        NodeType::Fifo => there.is_fifo(),
+        NodeType::Socket => there.is_socket(),
+        NodeType::File | NodeType::Dir => false,
+    }
+}
+
+/// What it means that `value` couldn't be set as the attribute `name` of `filename`. A filesystem that keeps an entry's attributes in one
+/// block says "no space" of a larger one too, though there is plenty: then a file of that size has room beside the entry (in it, for a
+/// directory: another filesystem may be mounted there).
+#[cfg(not(any(windows, target_os = "openbsd")))]
+fn xattr_not_set(filename: &Path, name: &str, value: &[u8], source: std::io::Error) -> LocalDestinationErrorKind {
+    let is_dir = fs::symlink_metadata(filename).is_ok_and(|meta| meta.is_dir());
+    let dir = if is_dir { Some(filename) } else { filename.parent() };
+    if source.kind() == std::io::ErrorKind::StorageFull && dir.is_some_and(|dir| has_room(dir, value.len())) {
+        return LocalDestinationErrorKind::XattrTooLarge { name: name.to_string(), filename: filename.to_path_buf(), size: value.len() };
+    }
+    LocalDestinationErrorKind::SettingXattrFailed { name: name.to_string(), filename: filename.to_path_buf(), source }
+}
+
+/// Whether the filesystem has room for a small file in `dir`, of `size` bytes at least.
+#[cfg(not(any(windows, target_os = "openbsd")))]
+#[must_use]
+pub fn has_room(dir: &Path, size: usize) -> bool {
+    // (a file without a name, so that there is none to see or to leave behind)
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        if let Ok(file) = open(dir, OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC, Mode::from_raw_mode(0o600)) {
+            return std::io::Write::write_all(&mut File::from(file), &vec![0; size.max(4096)]).is_ok();
+        }
+    }
+    // (where there are none of these: by what the filesystem says is free. Much more than any attribute is large)
+    #[allow(clippy::unnecessary_cast)]
+    nix::sys::statvfs::statvfs(dir).is_ok_and(|st| (st.blocks_available() as u64).saturating_mul(st.fragment_size() as u64) >= 1 << 20)
+}
+
+/// How many entries of a restore lack something of what the snapshot says about them, and weren't left out for it: it couldn't be set
+/// here, and the restore went on ([`LocalDestination::not_set`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NotSet {
+    /// Entries whose permissions aren't the snapshot's: the mode, or an access control list, by which others may be allowed more.
+    pub modes: u64,
+    /// Entries whose times aren't.
+    pub times: u64,
+    /// Entries whose other extended attributes aren't.
+    pub attributes: u64,
+    /// Whether a mode was changed at all, on any entry. With `modes`, and without this, the filesystem may not keep any.
+    pub any_mode_changed: bool,
+}
+
+/// What came of setting an entry's extended attributes.
+#[derive(Debug, Default)]
+pub(crate) struct AttributesSet {
+    /// An access control list isn't the snapshot's.
+    pub(crate) acl: bool,
+    /// Another attribute isn't.
+    pub(crate) other: bool,
+    /// The worst failure.
+    pub(crate) failed: Option<LocalDestinationErrorKind>,
+}
+
+#[cfg(not(any(windows, target_os = "openbsd")))]
+impl AttributesSet {
+    fn failed(&mut self, name: &str, err: LocalDestinationErrorKind) {
+        // (stored as attributes, but permissions: with one, the group's part of the mode is only the most that it allows)
+        if matches!(name, "system.posix_acl_access" | "system.posix_acl_default") {
+            self.acl = true;
+        } else {
+            self.other = true;
+        }
+        if self.failed.as_ref().is_none_or(|worst| err.weight() > worst.weight()) {
+            self.failed = Some(err);
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 /// Local destination, used when restoring.
@@ -152,6 +328,10 @@ pub struct LocalDestination {
     path: PathBuf,
     /// Whether we expect a single file as destination.
     is_file: bool,
+    /// What restores into it couldn't set, counted by the clones together.
+    not_set: std::sync::Arc<std::sync::Mutex<NotSet>>,
+    /// The devices that such restores left out.
+    left_out: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
 }
 
 impl LocalDestination {
@@ -197,7 +377,45 @@ impl LocalDestination {
             }
         }
 
-        Ok(Self { path, is_file })
+        Ok(Self {
+            path,
+            is_file,
+            not_set: std::sync::Arc::default(),
+            left_out: std::sync::Arc::default(),
+        })
+    }
+
+    /// What the restores into this destination, and into its clones, couldn't set so far, though they went on. All 0: every entry has
+    /// the permissions, times and extended attributes that the snapshot gives it. Owners aren't counted: an ordinary user can't give
+    /// files away. Nor are devices that this process may not make: they aren't there ([`Self::left_out`]).
+    #[must_use]
+    pub fn not_set(&self) -> NotSet {
+        *self.not_set.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The devices (relative to the base path) that restores into it, and into its clones, left out, since this process may not
+    /// make one.
+    #[must_use]
+    pub fn left_out(&self) -> Vec<PathBuf> {
+        self.left_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn leave_out(&self, device: &Path) {
+        self.left_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(device.to_path_buf());
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn mode_changed(&self) {
+        self.not_set.lock().unwrap_or_else(std::sync::PoisonError::into_inner).any_mode_changed = true;
+    }
+
+    /// Count an entry by what of it couldn't be set.
+    pub(crate) fn count_not_set(&self, mode: bool, times: bool, attributes: bool) {
+        let mut all = self.not_set.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.modes += u64::from(mode);
+        all.times += u64::from(times);
+        all.attributes += u64::from(attributes);
     }
 
     /// Path to the given item (relative to the base path)
@@ -315,12 +533,13 @@ impl LocalDestination {
         let filename = self.path(item)?;
         if let Some(mtime) = meta.mtime {
             let atime = meta.atime.unwrap_or(mtime);
-            set_symlink_file_times(
-                filename,
-                FileTime::from_system_time(atime.into()),
-                FileTime::from_system_time(mtime.into()),
-            )
-            .map_err(LocalDestinationErrorKind::SettingTimeMetadataFailed)?;
+            let (atime, mtime) = (FileTime::from_system_time(atime.into()), FileTime::from_system_time(mtime.into()));
+            if let Err(err) = set_symlink_file_times(&filename, atime, mtime) {
+                // (another user's file that has this time already lacks nothing)
+                if err.kind() != std::io::ErrorKind::PermissionDenied || !fs::symlink_metadata(&filename).is_ok_and(|now| FileTime::from_last_modification_time(&now) == mtime) {
+                    return Err(LocalDestinationErrorKind::SettingTimeMetadataFailed(err));
+                }
+            }
         }
 
         Ok(())
@@ -561,8 +780,17 @@ impl LocalDestination {
 
         if let Some(mode) = node.meta.mode {
             let mode = map_mode_from_go(mode);
-            fs::set_permissions(filename, fs::Permissions::from_mode(mode))
-                .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?;
+            let refused = match fs::set_permissions(&filename, fs::Permissions::from_mode(mode)) {
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Some(err),
+                set => set.map(|()| None).map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?,
+            };
+            // (some filesystems say yes and keep theirs, and the system takes a set-group-id bit away without a word; and
+            //  another user's file that has this mode already lacks nothing)
+            let now = fs::metadata(&filename).map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?.permissions().mode() & 0o7777;
+            if now != mode & 0o7777 {
+                let err = refused.unwrap_or_else(|| std::io::Error::other(format!("the mode is {now:o} still")));
+                return Err(LocalDestinationErrorKind::SettingFilePermissionsFailed(err));
+            }
         }
         Ok(())
     }
@@ -585,75 +813,70 @@ impl LocalDestination {
         &self,
         _item: impl AsRef<Path>,
         _extended_attributes: &[ExtendedAttribute],
-    ) -> LocalDestinationResult<()> {
-        Ok(())
+    ) -> AttributesSet {
+        AttributesSet::default()
     }
 
     #[cfg(not(any(windows, target_os = "openbsd")))]
-    /// Set extended attributes for `item` (relative to the base path)
+    /// Set the extended attributes of `item` (relative to the base path) to `extended_attributes`, all of them: what is there and isn't one of these is removed.
     ///
-    /// # Arguments
-    ///
-    /// * `item` - The item to set the extended attributes for
-    /// * `extended_attributes` - The extended attributes to set
-    ///
-    /// # Errors
-    ///
-    /// * If listing the extended attributes failed.
-    /// * If getting an extended attribute failed.
-    /// * If setting an extended attribute failed.
-    ///
-    /// # Returns
-    ///
-    /// Ok if the extended attributes were set.
-    ///
-    /// # Panics
-    ///
-    /// * If the extended attributes could not be set.
-    pub(crate) fn set_extended_attributes(
-        &self,
-        item: impl AsRef<Path>,
-        extended_attributes: &[ExtendedAttribute],
-    ) -> LocalDestinationResult<()> {
-        let filename = self.path(item)?;
+    /// Every one is tried, and the worst failure is returned: one that fails (a user attribute on an entry that refuses it) must not
+    /// keep the others, an access ACL among them, from being set, nor hide that the disk refused another.
+    pub(crate) fn set_extended_attributes(&self, item: impl AsRef<Path>, extended_attributes: &[ExtendedAttribute]) -> AttributesSet {
+        let mut set = AttributesSet::default();
+        let filename = match self.path(item) {
+            Ok(filename) => filename,
+            Err(err) => return AttributesSet { acl: true, other: true, failed: Some(err) },
+        };
         let mut done = vec![false; extended_attributes.len()];
-        let mut first_err: Option<LocalDestinationErrorKind> = None;
-
-        for curr_name in xattr::list(&filename).map_err(|err| {
-            LocalDestinationErrorKind::ListingXattrsFailed {
-                source: err,
-                path: filename.clone(),
+        let setting = |name: &str, source| LocalDestinationErrorKind::SettingXattrFailed {
+            name: name.to_string(),
+            filename: filename.clone(),
+            source,
+        };
+        let there = match xattr::list(&filename) {
+            Ok(there) => there,
+            Err(source) => {
+                // (a filesystem without any has none too many; which one is missing is all that is known otherwise)
+                let none = source.kind() == std::io::ErrorKind::Unsupported;
+                for ExtendedAttribute { name, .. } in extended_attributes {
+                    set.failed(name, setting(name, std::io::Error::from(source.kind())));
+                }
+                set.acl |= !none;
+                set.failed = Some(LocalDestinationErrorKind::ListingXattrsFailed { source, path: filename.clone() });
+                return set;
             }
-        })? {
+        };
+
+        for curr_name in there {
             match extended_attributes.iter().enumerate().find(
                 |(_, ExtendedAttribute { name, .. })| name == curr_name.to_string_lossy().as_ref(),
             ) {
                 Some((index, ExtendedAttribute { name, value })) => {
-                    let curr_value = xattr::get(&filename, name).map_err(|err| {
-                        LocalDestinationErrorKind::GettingXattrFailed {
+                    done[index] = true;
+                    match xattr::get(&filename, name) {
+                        Err(source) => set.failed(name, LocalDestinationErrorKind::GettingXattrFailed {
                             name: name.clone(),
                             filename: filename.clone(),
-                            source: err,
+                            source,
+                        }),
+                        Ok(curr_value) if value != &curr_value => {
+                            if let Err(err) = xattr::set(&filename, name, value.as_deref().unwrap_or_default()) {
+                                set.failed(name, xattr_not_set(&filename, name, value.as_deref().unwrap_or_default(), err));
+                            }
                         }
-                    })?;
-                    if value != &curr_value {
-                        if let Err(err) = xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new())) {
-                            let _ = first_err.get_or_insert(LocalDestinationErrorKind::SettingXattrFailed {
-                                name: name.clone(),
-                                filename: filename.clone(),
-                                source: err,
-                            });
-                        }
+                        Ok(_) => {}
                     }
-                    done[index] = true;
                 }
                 None => {
                     if let Err(err) = xattr::remove(&filename, &curr_name) {
-                        warn!(
-                            "error removing xattr {} on {}: {err}",
-                            curr_name.display(),
-                            filename.display()
-                        );
+                        let name = curr_name.to_string_lossy();
+                        warn!("error removing xattr {name} on {}: {err}", filename.display());
+                        let err = setting(&name, err);
+                        // (the system's own label, which it puts on every file here, isn't the entry's)
+                        if err.is_the_disks() || !name.starts_with("security.") {
+                            set.failed(&name, err);
+                        }
                     }
                 }
             }
@@ -661,19 +884,12 @@ impl LocalDestination {
 
         for (index, ExtendedAttribute { name, value }) in extended_attributes.iter().enumerate() {
             if !done[index] {
-                if let Err(err) = xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new())) {
-                    let _ = first_err.get_or_insert(LocalDestinationErrorKind::SettingXattrFailed {
-                        name: name.clone(),
-                        filename: filename.clone(),
-                        source: err,
-                    });
+                if let Err(err) = xattr::set(&filename, name, value.as_deref().unwrap_or_default()) {
+                    set.failed(name, xattr_not_set(&filename, name, value.as_deref().unwrap_or_default(), err));
                 }
             }
         }
-
-        // (every attribute is tried, the first failure reported after: one that fails (a user attribute on an entry
-        //  that refuses it) must not keep the others, an access ACL among them, from being set)
-        first_err.map_or(Ok(()), Err)
+        set
     }
 
     /// Set length of `item` (relative to the base path)
@@ -742,7 +958,8 @@ impl LocalDestination {
     }
 
     #[cfg(not(windows))]
-    /// Create a special file (relative to the base path)
+    /// Create a special file (relative to the base path). One that is there already and is `node`'s stays; another one of the same
+    /// kind, a link to somewhere else say, gives way to it in one step.
     ///
     /// # Arguments
     ///
@@ -751,6 +968,7 @@ impl LocalDestination {
     ///
     /// # Errors
     ///
+    /// * If an entry of another kind is there.
     /// * If the symlink could not be created.
     /// * If the device could not be converted to the correct type.
     /// * If the device could not be created.
@@ -759,8 +977,34 @@ impl LocalDestination {
         item: impl AsRef<Path>,
         node: &Node,
     ) -> LocalDestinationResult<()> {
+        if !node.is_special() {
+            return Ok(());
+        }
         let filename = self.path(item)?;
+        let Some(there) = fs::symlink_metadata(&filename).ok().filter(|there| same_kind(there.file_type(), node)) else {
+            return Self::make_special(filename, node);
+        };
+        if same_special(&filename, &there, node) {
+            return Ok(());
+        }
+        // (made beside it first, at a name that nothing has: without room for that, the one that is there stays)
+        for n in 0..16 {
+            let beside = filename.with_file_name(format!(".rustic-{}-{n}", std::process::id()));
+            if fs::symlink_metadata(&beside).is_ok() {
+                continue;
+            }
+            Self::make_special(beside.clone(), node)?;
+            return fs::rename(&beside, &filename).map_err(|err| {
+                let _ = fs::remove_file(&beside);
+                LocalDestinationErrorKind::OpeningFileFailed(err)
+            });
+        }
+        Err(LocalDestinationErrorKind::OpeningFileFailed(std::io::Error::from(std::io::ErrorKind::AlreadyExists)))
+    }
 
+    /// Make the symlink, device, named pipe or socket of `node` at `filename`.
+    #[cfg(not(windows))]
+    fn make_special(filename: PathBuf, node: &Node) -> LocalDestinationResult<()> {
         match &node.node_type {
             NodeType::Symlink { .. } => {
                 let linktarget = node.node_type.to_link();
@@ -1106,6 +1350,52 @@ mod tests {
         assert!(dest.read_at("../escaped_file", 0, 4).is_err());
         assert!(dest.get_matching_file("../escaped_file", 4).is_none());
 
+        Ok(())
+    }
+
+    /// Every attribute is tried, and the failure that is reported is the one that ends the restore, though another came before it.
+    /// (An attribute that is larger than a block has no room on ext4; elsewhere there is nothing to see)
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_worst_failure_of_the_attributes_is_reported() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().join("to").to_str().unwrap(), true, false)?;
+        fs::write(temp.path().join("to/f"), "")?;
+        let large = vec![b'x'; 60_000];
+        let no_room = xattr::set(temp.path().join("to/f"), "user.large", &large).is_err_and(|e| e.raw_os_error() == Some(Errno::ENOSPC as i32));
+        if !no_room || nix::unistd::geteuid().is_root() {
+            return Ok(());
+        }
+        let attribute = |name: &str, value: &[u8]| ExtendedAttribute { name: name.into(), value: Some(value.to_vec()) };
+        let refused = attribute("trusted.mine", b"1");
+        let file = temp.path().join("to/f");
+        let set = |attributes: &[ExtendedAttribute]| dest.set_extended_attributes("f", attributes);
+
+        let some = set(&[refused.clone(), attribute("user.a", b"a")]);
+        assert!((some.acl, some.other) == (false, true) && !some.failed.unwrap().is_the_disks());
+        // (no list at all: refused. The attribute with it is set)
+        let acl = attribute("system.posix_acl_access", b"none");
+        let some = set(&[acl.clone(), attribute("user.a", b"a")]);
+        assert!((some.acl, some.other) == (true, false) && some.failed.is_some());
+        let both = set(&[acl, refused.clone()]);
+        assert!(both.acl && both.other);
+        assert!(set(&[]).failed.is_none());
+        // (and one that the disk has no room for isn't too large)
+        let full = |name: &str| xattr_not_set(&file, name, &[], std::io::Error::from_raw_os_error(Errno::EDQUOT as i32));
+        let mut both = AttributesSet::default();
+        both.failed("user.large", xattr_not_set(&file, "user.large", &large, std::io::Error::from_raw_os_error(Errno::ENOSPC as i32)));
+        assert_eq!(both.failed.as_ref().unwrap().too_large_attribute(), Some("user.large"));
+        both.failed("user.c", full("user.c"));
+        both.failed("user.d", full("user.d"));
+        assert!(both.failed.as_ref().is_some_and(|e| e.is_the_disks() && e.to_string().contains("user.c")));
+        for attributes in [
+            [refused.clone(), attribute("user.large", &large), attribute("user.b", b"b")],
+            [attribute("user.large", &large), refused.clone(), attribute("user.b", b"b")],
+        ] {
+            let err = set(&attributes).failed.unwrap();
+            assert!(!err.is_the_disks() && err.too_large_attribute() == Some("user.large"), "{err}");
+            assert_eq!(xattr::get(temp.path().join("to/f"), "user.b")?.as_deref(), Some(&b"b"[..]));
+        }
         Ok(())
     }
 }

@@ -16,7 +16,7 @@ use crate::{
     backend::{
         FileType, ReadBackend,
         decrypt::DecryptReadBackend,
-        local_destination::{LocalDestination, LocalDestinationResult},
+        local_destination::{LocalDestination, LocalDestinationErrorKind, LocalDestinationResult, same_special},
         node::{Node, NodeType},
     },
     blob::{BlobLocation, BlobLocations},
@@ -507,7 +507,8 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         // process existing node
                         let mismatch = (node.is_dir() && !destination.file_type().is_dir())
                             || (node.is_file() && !destination.file_type().is_file())
-                            || node.is_special();
+                            // (one that is the snapshot's already stays)
+                            || node.is_special() && !destination.metadata().is_ok_and(|there| same_special(destination.path(), &there, node));
                         if mismatch && node.is_dir() && !opts.delete {
                             // the existing entry stays, so the directory can't be created
                             if !dry_run {
@@ -1196,7 +1197,21 @@ pub(crate) fn set_metadata(
 ) -> RusticResult<()> {
     debug!("setting metadata for {}", path.display());
     let check = |action, result| check_restore_metadata(opts.strict, path, action, result);
-    check("create special file", dest.create_special(path, node))?;
+    if let Err(err) = dest.create_special(path, node) {
+        // (without it the restored tree isn't the snapshot's, so that ends the restore, strict or not; except for a device that this
+        //  process may not make, whoever runs it: that is left out, as ever)
+        #[cfg(not(windows))]
+        if matches!(node.node_type, NodeType::Dev { .. } | NodeType::Chardev { .. }) && err.is_not_permitted() {
+            dest.leave_out(path);
+            return check("create special file", Err(err));
+        }
+        return Err(restore_failed(path, "create special file", err));
+    }
+    // (an entry that can't be looked at at all lacks all of it)
+    if let Err(err) = dest.path(path).map(std::fs::symlink_metadata).and_then(|there| there.map_err(LocalDestinationErrorKind::OpeningFileFailed)) {
+        dest.count_not_set(true, true, true);
+        return check("set metadata", Err(err));
+    }
     match (opts.no_ownership, opts.numeric_id) {
         (true, _) => {}
         (false, true) => check("set UID/GID", dest.set_uid_gid(path, &node.meta))?,
@@ -1207,23 +1222,27 @@ pub(crate) fn set_metadata(
     //  here already. The final mode then also brings an access ACL set here in line with it, as chmod does: both were
     //  taken together at backup)
     #[cfg(unix)]
-    if node.meta.mode.is_some() && !node.is_symlink() {
+    let had = node.meta.mode.filter(|_| !node.is_symlink()).and_then(|_| {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(abs) = dest.path(path) {
-            if let Ok(md) = std::fs::symlink_metadata(&abs) {
-                let mode = md.permissions().mode();
-                if !md.file_type().is_symlink() && mode & 0o200 == 0 {
-                    let _ = std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(mode | 0o200));
-                }
-            }
+        let abs = dest.path(path).ok()?;
+        let md = std::fs::symlink_metadata(&abs).ok()?;
+        let mode = md.permissions().mode();
+        if !md.file_type().is_symlink() && mode & 0o200 == 0 {
+            let _ = std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(mode | 0o200));
         }
+        Some(mode & 0o7777)
+    });
+    let attributes = dest.set_extended_attributes(path, &node.meta.extended_attributes);
+    let mode = dest.set_permission(path, node);
+    #[cfg(unix)]
+    if had.zip(node.meta.mode).is_some_and(|(had, to)| mode.is_ok() && had != crate::backend::ignore::mapper::nix_mapper::map_mode_from_go(to) & 0o7777) {
+        dest.mode_changed();
     }
-    check(
-        "set extended attributes",
-        dest.set_extended_attributes(path, &node.meta.extended_attributes),
-    )?;
-    check("set permissions", dest.set_permission(path, node))?;
-    check("set file times", dest.set_times(path, &node.meta))?;
+    let times = dest.set_times(path, &node.meta);
+    dest.count_not_set(attributes.acl || mode.is_err(), times.is_err(), attributes.other);
+    check("set extended attributes", attributes.failed.map_or(Ok(()), Err))?;
+    check("set permissions", mode)?;
+    check("set file times", times)?;
     Ok(())
 }
 
@@ -1237,6 +1256,22 @@ fn check_removal(path: &std::path::Path, action: &str, result: LocalDestinationR
     })
 }
 
+fn restore_failed(path: &std::path::Path, action: &str, err: LocalDestinationErrorKind) -> Box<RusticError> {
+    // (by a name of its own, `too_large_attribute`, so that a caller can tell it from a disk without room)
+    if let Some(name) = err.too_large_attribute().map(str::to_string) {
+        return RusticError::with_source(
+            ErrorKind::InputOutput,
+            "Restore failed: the extended attribute `{too_large_attribute}` of `{path}` is too large for the filesystem there, which has room otherwise.",
+            err,
+        )
+        .attach_context("too_large_attribute", name)
+        .attach_context("path", path.display().to_string());
+    }
+    RusticError::with_source(ErrorKind::InputOutput, "Restore failed to {action} for `{path}`.", err)
+        .attach_context("action", action)
+        .attach_context("path", path.display().to_string())
+}
+
 fn check_restore_metadata(
     strict: bool,
     path: &std::path::Path,
@@ -1244,14 +1279,9 @@ fn check_restore_metadata(
     result: LocalDestinationResult<()>,
 ) -> RusticResult<()> {
     if let Err(err) = result {
-        if strict {
-            return Err(RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Strict restore failed to {action} for `{path}`.",
-                err,
-            )
-            .attach_context("action", action)
-            .attach_context("path", path.display().to_string()));
+        // (the disk refuses, whatever it is for)
+        if strict || err.is_the_disks() || err.too_large_attribute().is_some() {
+            return Err(restore_failed(path, action, err));
         }
         warn!("restore {}: {action} failed: {err}", path.display());
     }
@@ -1889,5 +1919,97 @@ mod tests {
         plan_with(ops, &root).apply_pending(&dest, &opts).unwrap();
         assert!(!root.join("f").exists() && !root.join("f2").exists() && !root.join("f3").exists());
         assert!(root.join("n/m").is_dir());
+    }
+
+    /// A link or a named pipe that can't be made ends the restore, whatever the reason; also where it would replace one, and then the
+    /// reason is still the system's. A device that this process may not make is left out.
+    #[test]
+    #[cfg(unix)]
+    fn an_entry_that_cant_be_made_ends_the_restore() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::backend::node::Metadata;
+        let temp = tempfile::tempdir()?;
+        let dest = LocalDestination::new(temp.path().join("to").to_str().unwrap(), true, false)?;
+        let opts = RestoreOptions::default().no_ownership(true);
+        let make = |name: &str, node_type| {
+            set_metadata(&dest, opts, &PathBuf::from(name), &Node::new_node(std::ffi::OsStr::new(name), node_type, Metadata::default()))
+        };
+        let link = |to: &str| NodeType::from_link(std::path::Path::new(to));
+        let long = "t".repeat(5000);
+
+        make("l", link("target"))?;
+        for name in ["l", "new"] {
+            let err = make(name, link(&long)).expect_err("a target that is too long").to_string();
+            assert!(err.contains("Restore failed to create special file") && err.contains(name) && err.contains("code: 36"), "{err}");
+        }
+        assert_eq!(std::fs::read_link(temp.path().join("to/l"))?, std::path::Path::new("target"));
+        assert!(make(&"p".repeat(300), NodeType::Fifo).is_err());
+        make("p", NodeType::Fifo)?;
+        if !nix::unistd::geteuid().is_root() {
+            make("null", NodeType::Chardev { device: 259 })?;
+            assert!(!temp.path().join("to/null").exists());
+            assert_eq!(dest.left_out(), [PathBuf::from("null")]);
+        }
+        Ok(())
+    }
+
+    /// What the disk refuses ends the restore, whatever it is for; what this user, or this filesystem, may not have doesn't.
+    #[test]
+    #[cfg(unix)]
+    fn a_disk_that_refuses_ends_the_restore() {
+        use nix::errno::Errno;
+        let path = std::path::Path::new("f");
+        let io = |errno: Errno| std::io::Error::from_raw_os_error(errno as i32);
+        let all = |errno: Errno| {
+            [
+                LocalDestinationErrorKind::OpeningFileFailed(io(errno)),
+                LocalDestinationErrorKind::SettingTimeMetadataFailed(io(errno)),
+                LocalDestinationErrorKind::SettingFilePermissionsFailed(io(errno)),
+                LocalDestinationErrorKind::FromErrnoError(errno),
+            ]
+        };
+        for errno in [Errno::ENOSPC, Errno::EDQUOT, Errno::EIO, Errno::EROFS] {
+            for err in all(errno) {
+                let shown = format!("{err:?}");
+                assert!(check_restore_metadata(false, path, "set permissions", Err(err)).is_err(), "{shown}");
+            }
+        }
+        for errno in [Errno::EPERM, Errno::EACCES, Errno::ENOTSUP, Errno::EINVAL, Errno::E2BIG] {
+            for err in all(errno) {
+                let shown = format!("{err:?}");
+                assert!(check_restore_metadata(false, path, "set permissions", Err(err)).is_ok(), "{shown}");
+            }
+        }
+    }
+
+    /// What couldn't be set is counted, one entry at most once in each number; an entry that can't be opened for it counts in all three.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn what_cant_be_set_is_counted() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::backend::{local_destination::NotSet, node::{ExtendedAttribute, Metadata}};
+        if nix::unistd::geteuid().is_root() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let to = temp.path().join("to");
+        let dest = LocalDestination::new(to.to_str().unwrap(), true, false)?;
+        let counted = |modes, times, attributes| NotSet { modes, times, attributes, any_mode_changed: true };
+        let set = |name: &str, attributes: &[&str]| {
+            let extended_attributes = attributes.iter().map(|name| ExtendedAttribute { name: (*name).into(), value: Some(b"v".to_vec()) }).collect();
+            let meta = Metadata { mode: Some(0o600), mtime: Some(jiff::Timestamp::UNIX_EPOCH), extended_attributes, ..Metadata::default() };
+            set_metadata(&dest.clone(), RestoreOptions::default().no_ownership(true), &PathBuf::from(name), &Node::new_node(std::ffi::OsStr::new(name), NodeType::File, meta))
+        };
+        assert_eq!(dest.not_set(), NotSet::default());
+        std::fs::write(to.join("f"), "")?;
+        std::fs::set_permissions(to.join("f"), std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+        set("f", &["user.a"])?;
+        assert_eq!(dest.not_set(), counted(0, 0, 0));
+        set("f", &["trusted.a", "trusted.b", "user.a"])?;
+        assert_eq!(dest.not_set(), counted(0, 0, 1));
+        // (an access control list: with the mode set, though without it)
+        set("f", &["system.posix_acl_access"])?;
+        assert_eq!(dest.not_set(), counted(1, 0, 1));
+        set("missing", &[])?;
+        assert_eq!(dest.not_set(), counted(2, 1, 2));
+        Ok(())
     }
 }
