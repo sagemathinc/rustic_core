@@ -144,7 +144,7 @@ pub enum LocalDestinationErrorKind {
     },
     /// `{0:?}` got another name while it was restored: nothing more is written into it, since that name would get it too
     AnotherName(PathBuf),
-    /// `{0:?}` was changed while it was copied, to be put in its own place
+    /// `{0:?}` was changed while the restore made it anew
     ChangedMeanwhile(PathBuf),
     /// failed to create hardlink from `{source_path:?}` to `{filename:?}` with `{source:?}`
     HardLinkingFailed {
@@ -1267,7 +1267,7 @@ impl LocalDestination {
                 .map(|(file, at)| (file, Some(at)))
                 .map_err(LocalDestinationErrorKind::OpeningFileFailed)?,
         };
-        let new = Anew { file, named, to };
+        let new = Anew { file, named, was: fs::symlink_metadata(&to).ok().map(|m| as_it_is(&m)), to };
         new.file.set_len(size).map_err(LocalDestinationErrorKind::SettingFileLengthFailed)?;
         Ok(new)
     }
@@ -1282,7 +1282,7 @@ impl LocalDestination {
     /// [`Self::make_anew`], with `copied` called once the copy is made.
     #[cfg(not(windows))]
     fn copy_anew(&self, item: impl AsRef<Path>, holes: bool, copied: impl FnOnce()) -> LocalDestinationResult<()> {
-        use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
         let path = self.path(&item)?;
         let old = OpenOptions::new()
             .read(true)
@@ -1293,7 +1293,9 @@ impl LocalDestination {
         if !was.is_file() {
             return Err(LocalDestinationErrorKind::ChangedMeanwhile(path));
         }
-        let new = self.begin_anew(item, was.len())?;
+        // (the file that is read, and not what has its name by now)
+        let mut new = self.begin_anew(item, was.len())?;
+        new.was = Some(as_it_is(&was));
         let (mut at, mut data) = (0, vec![0; 1 << 20]);
         while at < was.len() {
             // (over a hole at once)
@@ -1314,12 +1316,6 @@ impl LocalDestination {
             at += many as u64;
         }
         copied();
-        // (its change time isn't asked: another name of it may have been put aside just before, which changes that)
-        let is = fs::symlink_metadata(&path).map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
-        let id = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
-        if id(&is) != id(&was) {
-            return Err(LocalDestinationErrorKind::ChangedMeanwhile(path));
-        }
         new.put_in_place()
     }
 
@@ -1460,6 +1456,14 @@ fn beside<T>(dir: &Path, make: impl Fn(&Path) -> std::io::Result<T>) -> std::io:
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
+/// What a change of a file would change: which one it is, its size and its time. (Not its change time: another name of it may have been put
+/// aside just before, which changes that.)
+#[cfg(not(windows))]
+fn as_it_is(m: &fs::Metadata) -> [i128; 5] {
+    use std::os::unix::fs::MetadataExt;
+    [m.dev().into(), m.ino().into(), m.len().into(), m.mtime().into(), m.mtime_nsec().into()]
+}
+
 /// A file that takes the place of another once it is whole ([`LocalDestination::begin_anew`]). Dropped before that, it is gone, and the
 /// old one is as it was.
 #[cfg(not(windows))]
@@ -1468,6 +1472,8 @@ pub(crate) struct Anew {
     file: File,
     /// The name it has beside the old one, if any.
     named: Option<PathBuf>,
+    /// The old one, if there is one ([`as_it_is`]).
+    was: Option<[i128; 5]>,
     to: PathBuf,
 }
 
@@ -1479,7 +1485,7 @@ impl Anew {
         super::sparse::write_fresh(&self.file, offset, data, ranges.as_ref()).map_err(LocalDestinationErrorKind::CouldNotWriteToBuffer)
     }
 
-    /// Put it, whole, in the old one's place.
+    /// Put it, whole, in the old one's place, unless somebody changed that one meanwhile.
     pub(crate) fn put_in_place(mut self) -> LocalDestinationResult<()> {
         // (on the disk before it has a name: else a power failure could leave the name without the content)
         self.file.sync_data().map_err(LocalDestinationErrorKind::CouldNotWriteToBuffer)?;
@@ -1490,6 +1496,9 @@ impl Anew {
             let ((), at) = beside(dir, |at| Ok(linkat(CWD, by_descriptor(&self.file), CWD, at, AtFlags::SYMLINK_FOLLOW)?))
                 .map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
             self.named = Some(at);
+        }
+        if fs::symlink_metadata(&self.to).ok().map(|m| as_it_is(&m)) != self.was {
+            return Err(LocalDestinationErrorKind::ChangedMeanwhile(self.to.clone()));
         }
         if let Some(at) = &self.named {
             fs::rename(at, &self.to).map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
@@ -1659,6 +1668,12 @@ mod tests {
             assert_eq!((beside(), fs::read(at("to/a"))?, fs::read(at("other"))?), (0, b"two\0\0x".to_vec(), b"one".to_vec()));
             assert_eq!((fs::metadata(at("to/a"))?.mode() & 0o7777, fs::metadata(at("other"))?.mode() & 0o7777), (0o600, 0o644));
         }
+        // (one that is changed while the new one is written)
+        let new = LocalDestination::begin(unnamed(&at("to")), at("to/a"), 3)?;
+        new.write(0, b"two", false)?;
+        fs::write(at("to/a"), "saved")?;
+        assert!(matches!(new.put_in_place(), Err(LocalDestinationErrorKind::ChangedMeanwhile(path)) if path == at("to/a")));
+        assert_eq!((fs::read(at("to/a"))?, fs::read_dir(at("to"))?.count()), (b"saved".to_vec(), 1));
         // (a copy, holes too)
         let mut data = vec![0; 5_000_000];
         data[2_500_000] = 1;
