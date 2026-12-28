@@ -19,7 +19,7 @@ use crate::{
         local_destination::{LocalDestination, LocalDestinationErrorKind, LocalDestinationResult, same_special},
         node::{Node, NodeType},
     },
-    blob::{BlobLocation, BlobLocations},
+    blob::{BlobLocation, BlobLocations, DataId},
     error::{ErrorKind, RusticError, RusticResult},
     repofile::packfile::PackId,
     repository::{IndexedFull, IndexedTree, Open, Repository},
@@ -83,6 +83,13 @@ pub struct FileStat {
 }
 
 impl FileStat {
+    /// Whether `meta` has another size or modification time: then somebody wrote to the file since, or put another one in its place.
+    /// (Not by its other numbers: a new name or mode of it moves ctime, and some filesystems give out new inode numbers.)
+    pub(crate) fn differs(&self, meta: &std::fs::Metadata) -> bool {
+        let now = Self::of(meta);
+        (self.size, self.mtime_ns) != (now.size, now.mtime_ns)
+    }
+
     /// The stat of `meta`.
     #[must_use]
     pub fn of(meta: &std::fs::Metadata) -> Self {
@@ -222,6 +229,7 @@ pub(crate) fn restore_repository<S: IndexedTree>(
         dest,
         &file_infos.names,
         &in_place,
+        &file_infos.seen(dest, &in_place),
         file_infos.file_lengths,
         file_infos.r,
         file_infos.restore_size,
@@ -726,8 +734,10 @@ impl RestorePlan {
                 self.restore_size += length;
             }
         }
-        if let Some(v) = self.verified.get_mut(idx) {
-            *v = None;
+        for of in [&mut self.verified, &mut self.compared] {
+            if let Some(v) = of.get_mut(idx) {
+                *v = None;
+            }
         }
     }
 
@@ -1338,7 +1348,7 @@ fn check_restore_metadata(
 
 struct PackInfo {
     pack_id: PackId,
-    from_file: Option<(usize, u64, u32)>,
+    from_file: Option<(usize, u64, u32, DataId)>,
     locations: BlobLocations<SmallVec<[(usize, u64); 1]>>,
 }
 
@@ -1386,6 +1396,7 @@ fn restore_contents<S: Open>(
     dest: &LocalDestination,
     filenames: &Filenames,
     in_place: &[Option<u64>],
+    seen: &[Option<FileStat>],
     file_lengths: Vec<u64>,
     restore_info: RestoreInfo,
     restore_size: u64,
@@ -1397,9 +1408,9 @@ fn restore_contents<S: Open>(
     for (i, _) in file_lengths.iter().enumerate().filter(|(_, size)| **size == 0) {
         let path = &filenames[i];
         match in_place[i] {
-            Some(names) => dest.set_length(path, 0, names),
+            Some(names) => dest.set_length(path, 0, names, seen[i].as_ref()),
             #[cfg(not(windows))]
-            None => dest.begin_anew(path, 0).and_then(crate::backend::local_destination::Anew::put_in_place),
+            None => dest.begin_anew(path, 0, seen[i].as_ref()).and_then(crate::backend::local_destination::Anew::put_in_place),
             #[cfg(windows)]
             None => unreachable!("every file is written in place"),
         }
@@ -1433,7 +1444,7 @@ fn restore_contents<S: Open>(
             let from_file = fls
                 .iter()
                 .find(|fl| fl.matches)
-                .map(|fl| (fl.file_idx, fl.file_start, bl.data_length()));
+                .map(|fl| (fl.file_idx, fl.file_start, bl.data_length(), fl.id));
 
             let name_dests = fls
                 .iter()
@@ -1481,28 +1492,21 @@ fn restore_contents<S: Open>(
              }|
              -> RusticResult<()> {
                 if !blobs.is_empty() {
-                    let read_data = match &from_file {
-                        Some((file_idx, offset_file, length_file)) => {
-                            // read from existing file
-                            dest.read_at(&filenames[*file_idx], *offset_file, (*length_file).into())
-                                .map_err(|err| {
-                                    RusticError::with_source(
-                                        ErrorKind::InputOutput,
-                                        "Failed to read existing restore contents.",
-                                        err,
-                                    )
-                                })?
-                        }
-                        None => {
-                            // read needed part of the pack
-                            be.read_partial(FileType::Pack, &pack_id, false, offset, length)?
-                        }
+                    // read from existing file, if it still has that
+                    let there = from_file.and_then(|(file_idx, offset_file, length_file, id)| {
+                        dest.read_matching(&filenames[file_idx], offset_file, length_file.into(), &id)
+                    });
+                    let from_file = there.is_some();
+                    let read_data = match there {
+                        Some(data) => data,
+                        // read needed part of the pack
+                        None => be.read_partial(FileType::Pack, &pack_id, false, offset, length)?,
                     };
 
                     // Parallelize packs, not one queued task per repeated chunk reference.
                     for (bl, name_dests) in blobs {
                         let size = bl.data_length().into();
-                        let data = if from_file.is_some() {
+                        let data = if from_file {
                             read_data.clone()
                         } else {
                             let start = usize::try_from(bl.offset - offset)
@@ -1524,7 +1528,7 @@ fn restore_contents<S: Open>(
                             let mut sizes_guard = sizes.lock().unwrap();
                             let filesize = sizes_guard[file_idx];
                             if filesize > 0 {
-                                dest.set_length(path, filesize, names).map_err(|err| {
+                                dest.set_length(path, filesize, names, seen[file_idx].as_ref()).map_err(|err| {
                                     RusticError::with_source(
                                         ErrorKind::InputOutput,
                                         "Failed to set restore file length for `{path}`.",
@@ -1575,14 +1579,13 @@ fn restore_contents<S: Open>(
                 RusticError::with_source(ErrorKind::InputOutput, "Failed to make the file `{path}` anew, which has other names.", err)
                     .attach_context("path", path.display().to_string())
             };
-            let new = dest.begin_anew(path, lengths[file_idx]).map_err(failed)?;
+            let new = dest.begin_anew(path, lengths[file_idx], seen[file_idx].as_ref()).map_err(failed)?;
             let write = |part: &Part| -> RusticResult<()> {
-                let data = match &part.from {
-                    PartFrom::File(file_idx, start) => dest.read_at(&filenames[*file_idx], *start, part.length).map_err(failed)?,
-                    PartFrom::Pack(pack, bl) => {
-                        let data = be.read_partial(FileType::Pack, pack, false, bl.offset, bl.length)?;
-                        be.read_encrypted_from_partial(&data, bl.uncompressed_length)?
-                    }
+                let there = part.from.and_then(|(file_idx, start)| dest.read_matching(&filenames[file_idx], start, part.length, &part.id));
+                let data = if let Some(data) = there { data } else {
+                    let (pack, bl) = &part.stored;
+                    let data = be.read_partial(FileType::Pack, pack, false, bl.offset, bl.length)?;
+                    be.read_encrypted_from_partial(&data, bl.uncompressed_length)?
                 };
                 new.write(part.start, &data, sparse != SparseRestore::No).map_err(failed)?;
                 if !part.there {
@@ -1608,16 +1611,12 @@ fn restore_contents<S: Open>(
 struct Part {
     start: u64,
     length: u64,
-    from: PartFrom,
+    /// This file should have it, from there on: the old one itself, or another that was restored just before.
+    from: Option<(usize, u64)>,
+    stored: (PackId, BlobLocation),
+    id: DataId,
     /// The old file has it.
     there: bool,
-}
-
-#[cfg(not(windows))]
-enum PartFrom {
-    /// This file has it, from there on: the old one itself, or another that was restored just before.
-    File(usize, u64),
-    Pack(PackId, BlobLocation),
 }
 
 /// The parts of each file that is made anew, and where each comes from once the others are written.
@@ -1631,7 +1630,9 @@ fn parts_anew(restore_info: &RestoreInfo, in_place: &[Option<u64>]) -> BTreeMap<
             anew.entry(fl.file_idx).or_default().push(Part {
                 start: fl.file_start,
                 length: bl.data_length().into(),
-                from: from.map_or(PartFrom::Pack(*pack, *bl), |from| PartFrom::File(from.file_idx, from.file_start)),
+                from: from.map(|from| (from.file_idx, from.file_start)),
+                stored: (*pack, *bl),
+                id: fl.id,
                 there: fl.matches,
             });
         }
@@ -1655,6 +1656,8 @@ pub struct RestorePlan {
     /// Per entry of `names`: if that file was read and found equal to its node (verified, nothing to write), its stat
     /// from just before the read
     verified: Vec<Option<FileStat>>,
+    /// Per entry of `names`: if that file was compared with its node, equal or not, its stat from just before that
+    compared: Vec<Option<FileStat>>,
     /// The restore information
     r: RestoreInfo,
     /// candidates for hardlinks
@@ -1685,6 +1688,8 @@ struct FileLocation {
     file_idx: usize,
     /// The start of the file within the blob
     file_start: u64,
+    /// The blob, which is the hash of what it holds
+    id: DataId,
     /// Whether the file matches the blob
     ///
     /// This indicates that the file exists and these contents are already correct.
@@ -1713,6 +1718,28 @@ impl RestorePlan {
         self.names.iter().zip(verified)
             .map(|(path, verified)| if verified { Some(1) } else { dest.names_in_place(path, group(&self.groups, path)) })
             .collect()
+    }
+
+    /// Per file to restore: what it has to be still like when it is first written to. The plan's comparison may be minutes old by then, and
+    /// what somebody saved since isn't what the plan has compared.
+    fn seen(&self, dest: &LocalDestination, in_place: &[Option<u64>]) -> Vec<Option<FileStat>> {
+        let mut met = BTreeMap::<u64, Vec<usize>>::new();
+        for (i, stat) in self.compared.iter().enumerate().filter_map(|(i, stat)| Some((i, stat.as_ref()?))) {
+            met.entry(stat.ino).or_default().push(i);
+        }
+        let mut seen = self.compared.clone();
+        // (one name here that is two of the snapshot's, in a directory that is mounted at two places of the destination: this restore itself
+        //  changes what the second one is, so nothing can be told by its stat. Whether it is that is asked by its real directory)
+        for of in met.values().filter(|of| of.len() > 1) {
+            let mut names = BTreeMap::<_, Vec<usize>>::new();
+            for i in of.iter().copied().filter(|i| in_place[*i].is_none() || self.verified[*i].is_none()) {
+                names.entry(dest.real_name(&self.names[i])).or_default().push(i);
+            }
+            for i in names.into_iter().filter(|(name, of)| name.is_none() || of.len() > 1).flat_map(|(_, of)| of) {
+                seen[i] = None;
+            }
+        }
+        seen
     }
 
     /// Add the file to [`FileLocation`] using `index` to get blob information.
@@ -1826,6 +1853,7 @@ impl RestorePlan {
         let file_idx = self.names.len();
         self.names.push(name);
         self.verified.push(None);
+        self.compared.push(pre_stat);
         let mut open_file = open_file
             .take()
             .map(crate::backend::source_reader::SourceReader::<std::fs::File>::file)
@@ -1854,6 +1882,7 @@ impl RestorePlan {
             blob_location.push(FileLocation {
                 file_idx,
                 file_start: file_pos,
+                id: *id,
                 matches,
             });
 

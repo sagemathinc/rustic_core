@@ -28,6 +28,8 @@ use crate::backend::ignore::mapper::nix_mapper::map_mode_from_go;
 use crate::backend::node::NodeType;
 use crate::{
     backend::node::{ExtendedAttribute, Metadata, Node},
+    blob::DataId,
+    commands::restore::FileStat,
     error::{ErrorKind, RusticError, RusticResult},
 };
 
@@ -144,7 +146,7 @@ pub enum LocalDestinationErrorKind {
     },
     /// `{0:?}` got another name while it was restored: nothing more is written into it, since that name would get it too
     AnotherName(PathBuf),
-    /// `{0:?}` was changed while the restore made it anew
+    /// `{0:?}` was changed since the restore compared it, or while it made it anew
     ChangedMeanwhile(PathBuf),
     /// failed to create hardlink from `{source_path:?}` to `{filename:?}` with `{source:?}`
     HardLinkingFailed {
@@ -914,12 +916,13 @@ impl LocalDestination {
     ///
     /// Existing bytes within the new length are preserved for matching-chunk reuse. A file with more than `names` names isn't touched
     /// ([`Self::names_in_place`]); the same goes for the writes.
-    /// If it doesn't exist, create a new (empty) one with given length.
+    /// If it doesn't exist, create a new (empty) one with given length. With `seen`, it has to be there and still be like this.
     pub(crate) fn set_length(
         &self,
         item: impl AsRef<Path>,
         size: u64,
         names: u64,
+        seen: Option<&FileStat>,
     ) -> LocalDestinationResult<()> {
         let filename = self.path(item)?;
         let dir = filename
@@ -927,12 +930,18 @@ impl LocalDestination {
             .ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?;
         fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
 
+        let changed = || LocalDestinationErrorKind::ChangedMeanwhile(filename.clone());
         let file = OpenOptions::new()
-            .create(true)
+            .create(seen.is_none())
             .truncate(false)
             .write(true)
             .open(&filename)
-            .map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
+            .map_err(|e| if seen.is_some() && e.kind() == std::io::ErrorKind::NotFound { changed() } else { LocalDestinationErrorKind::OpeningFileFailed(e) })?;
+        if let Some(seen) = seen
+            && seen.differs(&file.metadata().map_err(LocalDestinationErrorKind::OpeningFileFailed)?)
+        {
+            return Err(changed());
+        }
         no_other_name(&file, filename, names)?;
         file.set_len(size)
             .map_err(LocalDestinationErrorKind::SettingFileLengthFailed)
@@ -1131,6 +1140,11 @@ impl LocalDestination {
         Ok(vec.into())
     }
 
+    /// [`Self::read_at`], if that is `id`'s content: somebody may have saved the file since it was compared. `None` too when it can't be read.
+    pub(crate) fn read_matching(&self, item: impl AsRef<Path>, offset: u64, length: u64, id: &DataId) -> Option<Bytes> {
+        self.read_at(item, offset, length).ok().filter(|data| id.blob_matches_reader(length, &mut data.as_ref()))
+    }
+
     /// Check if a matching file exists.
     ///
     /// # Arguments
@@ -1232,8 +1246,7 @@ impl LocalDestination {
             .filter_map(|name| {
                 let path = self.path(name).ok()?;
                 let same = fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == (there.dev(), there.ino()));
-                let dir = fs::metadata(path.parent()?).ok().filter(|_| same && !is_mounted(&path))?;
-                Some((dir.dev(), dir.ino(), path.file_name()?.to_owned()))
+                if same && !is_mounted(&path) { self.real_name(name) } else { None }
             })
             .collect();
         (names.len() as u64 == there.nlink()).then_some(there.nlink())
@@ -1246,18 +1259,34 @@ impl LocalDestination {
         Some(1)
     }
 
-    /// Begin a new file of `size` zeros that is to take the place of the ordinary file at `item`, whose other names keep the old one.
+    /// Which name `item` is, by its real directory: a directory can be mounted at two places. `None` where that can't be asked.
     #[cfg(not(windows))]
-    pub(crate) fn begin_anew(&self, item: impl AsRef<Path>, size: u64) -> LocalDestinationResult<Anew> {
+    pub(crate) fn real_name(&self, item: impl AsRef<Path>) -> Option<(u64, u64, std::ffi::OsString)> {
+        use std::os::unix::fs::MetadataExt;
+        let path = self.path(item).ok()?;
+        let dir = fs::metadata(path.parent()?).ok()?;
+        Some((dir.dev(), dir.ino(), path.file_name()?.to_owned()))
+    }
+
+    #[cfg(windows)]
+    /// The path itself: a directory has no number on Windows.
+    pub(crate) fn real_name(&self, item: impl AsRef<Path>) -> Option<(u64, u64, std::ffi::OsString)> {
+        Some((0, 0, self.path(item).ok()?.into_os_string()))
+    }
+
+    /// Begin a new file of `size` zeros that is to take the place of the ordinary file at `item`, whose other names keep the old one.
+    /// With `seen`, only if that one is still like this.
+    #[cfg(not(windows))]
+    pub(crate) fn begin_anew(&self, item: impl AsRef<Path>, size: u64, seen: Option<&FileStat>) -> LocalDestinationResult<Anew> {
         let to = self.path(item)?;
         let dir = to.parent().ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(to.clone()))?;
         let unnamed = unnamed(dir);
-        Self::begin(unnamed, to, size)
+        Self::begin(unnamed, to, size, seen)
     }
 
     /// [`Self::begin_anew`] with this file, or else one that has a name.
     #[cfg(not(windows))]
-    fn begin(unnamed: Option<File>, to: PathBuf, size: u64) -> LocalDestinationResult<Anew> {
+    fn begin(unnamed: Option<File>, to: PathBuf, size: u64, seen: Option<&FileStat>) -> LocalDestinationResult<Anew> {
         use std::os::unix::fs::OpenOptionsExt;
         let dir = to.parent().ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(to.clone()))?;
         // (a name that nothing has. A symlink isn't followed)
@@ -1267,7 +1296,12 @@ impl LocalDestination {
                 .map(|(file, at)| (file, Some(at)))
                 .map_err(LocalDestinationErrorKind::OpeningFileFailed)?,
         };
-        let new = Anew { file, named, was: fs::symlink_metadata(&to).ok().map(|m| as_it_is(&m)), to };
+        let there = fs::symlink_metadata(&to).ok();
+        let changed = seen.is_some_and(|seen| there.as_ref().is_none_or(|there| seen.differs(there)));
+        let new = Anew { file, named, was: there.map(|m| as_it_is(&m)), to };
+        if changed {
+            return Err(LocalDestinationErrorKind::ChangedMeanwhile(new.to.clone()));
+        }
         new.file.set_len(size).map_err(LocalDestinationErrorKind::SettingFileLengthFailed)?;
         Ok(new)
     }
@@ -1294,7 +1328,7 @@ impl LocalDestination {
             return Err(LocalDestinationErrorKind::ChangedMeanwhile(path));
         }
         // (the file that is read, and not what has its name by now)
-        let mut new = self.begin_anew(item, was.len())?;
+        let mut new = self.begin_anew(item, was.len(), None)?;
         new.was = Some(as_it_is(&was));
         let (mut at, mut data) = (0, vec![0; 1 << 20]);
         while at < was.len() {
@@ -1602,6 +1636,42 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_was_changed_since_it_was_compared_is_neither_written_nor_read_from() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let a = temp.path().join("a");
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        let time = || filetime::set_file_mtime(&a, filetime::FileTime::from_unix_time(1, 2));
+        fs::write(&a, "compared")?;
+        time()?;
+        let seen = FileStat::of(&fs::metadata(&a)?);
+        let id = DataId::from(crate::crypto::hasher::hash(b"pare"));
+        let read = || dest.read_matching("a", 3, 4, &id);
+        assert_eq!(read().as_deref(), Some(b"pare".as_slice()));
+        dest.set_length("a", 8, 1, Some(&seen))?;
+        let write = || dest.set_length("a", 4, 1, Some(&seen));
+        // (the same size, and a time of its own; a longer one with the same time; and none)
+        fs::write(&a, "saved it")?;
+        for how in ["time", "size", "gone"] {
+            assert_eq!(read(), None, "{how}");
+            let is = fs::read(&a).ok();
+            assert!(matches!(write(), Err(LocalDestinationErrorKind::ChangedMeanwhile(path)) if path == a), "{how}");
+            assert_eq!(fs::read(&a).ok(), is, "{how}");
+            if how == "time" {
+                fs::write(&a, "saved it once more")?;
+                time()?;
+            } else if how == "size" {
+                fs::remove_file(&a)?;
+            }
+        }
+        // (without having been compared, it is made. What is read goes by the content alone)
+        dest.set_length("a", 4, 1, None)?;
+        assert_eq!((fs::read(&a)?, read()), (vec![0; 4], None));
+        fs::write(&a, "prepared again")?;
+        assert_eq!(read().as_deref(), Some(b"pare".as_slice()));
+        Ok(())
+    }
+
+    #[test]
     #[cfg(not(windows))]
     fn a_file_is_changed_in_place_only_when_the_snapshot_gives_it_all_of_its_names() -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempdir()?;
@@ -1629,7 +1699,7 @@ mod tests {
         assert_eq!(ask("a", &["a", "b", "sub/c"]), None);
         assert_eq!(ask("sub/c", &["a", "b", "sub/c", "same/c"]), None);
         // (and one that got a name since it was asked isn't written)
-        assert!(matches!(dest.set_length("a", 1, 3), Err(LocalDestinationErrorKind::AnotherName(path)) if path == at("to/a")));
+        assert!(matches!(dest.set_length("a", 1, 3, None), Err(LocalDestinationErrorKind::AnotherName(path)) if path == at("to/a")));
         assert!(matches!(dest.write_at("a", 0, b"two", 3), Err(LocalDestinationErrorKind::AnotherName(_))));
         let ranges = crate::backend::sparse::ZeroRanges::new(b"two");
         assert!(matches!(dest.write_sparse_at("a", 0, b"two", false, &ranges, 3), Err(LocalDestinationErrorKind::AnotherName(_))));
@@ -1653,7 +1723,7 @@ mod tests {
             fs::set_permissions(at("to/a"), fs::Permissions::from_mode(0o644))?;
             let _ = fs::remove_file(at("other"));
             fs::hard_link(at("to/a"), at("other"))?;
-            let begin = |file| LocalDestination::begin(file, at("to/a"), 6);
+            let begin = |file| LocalDestination::begin(file, at("to/a"), 6, None);
             let beside = || fs::read_dir(at("to")).unwrap().count() - 1;
             // (dropped before it is whole: nothing is left)
             let new = begin(if hidden { unnamed(&at("to")) } else { None })?;
@@ -1668,8 +1738,20 @@ mod tests {
             assert_eq!((beside(), fs::read(at("to/a"))?, fs::read(at("other"))?), (0, b"two\0\0x".to_vec(), b"one".to_vec()));
             assert_eq!((fs::metadata(at("to/a"))?.mode() & 0o7777, fs::metadata(at("other"))?.mode() & 0o7777), (0o600, 0o644));
         }
+        // (one that isn't what the plan saw any more isn't begun, whatever its size is: not for another name, but for its time or content)
+        let seen = FileStat::of(&fs::metadata(at("to/a"))?);
+        let begin = || dest.begin_anew("a", 3, Some(&seen)).map(drop);
+        fs::hard_link(at("to/a"), at("fourth"))?;
+        begin()?;
+        fs::remove_file(at("fourth"))?;
+        fs::write(at("to/a"), "sixsix")?;
+        assert!(matches!(begin(), Err(LocalDestinationErrorKind::ChangedMeanwhile(path)) if path == at("to/a")));
+        fs::remove_file(at("to/a"))?;
+        assert!(matches!(begin(), Err(LocalDestinationErrorKind::ChangedMeanwhile(_))));
+        assert_eq!(fs::read_dir(at("to"))?.count(), 0);
+        fs::write(at("to/a"), "one")?;
         // (one that is changed while the new one is written)
-        let new = LocalDestination::begin(unnamed(&at("to")), at("to/a"), 3)?;
+        let new = LocalDestination::begin(unnamed(&at("to")), at("to/a"), 3, None)?;
         new.write(0, b"two", false)?;
         fs::write(at("to/a"), "saved")?;
         assert!(matches!(new.put_in_place(), Err(LocalDestinationErrorKind::ChangedMeanwhile(path)) if path == at("to/a")));
